@@ -1120,8 +1120,10 @@ export async function listScripts({ _deps } = {}) {
  *   4. Find the list row whose title prefix-matches `name`. Use exact
  *      title-portion match (text before "Version:") to disambiguate
  *      "Foo" from "Foo v2".
- *   5. Invoke the React onClick on .itemInfo-gisYB8vu with a full
- *      SyntheticEvent shape (TV's handler calls isDefaultPrevented()).
+ *   5. Invoke the React onClick on the row's [class*="itemInfo"] element
+ *      (hash-proof prefix match — CSS-module hashes drift per TV release)
+ *      with a full SyntheticEvent shape (TV's handler calls
+ *      isDefaultPrevented()).
  *   6. Close the dialog via mouse-event sequence on [data-qa-id="close"]
  *      (ESC is ignored by TV's dialog).
  *   7. Verify the title button now shows the requested name.
@@ -1227,19 +1229,28 @@ export async function switchScript({ name, _deps }) {
   await new Promise(r => setTimeout(r, 400));
 
   // Find the row matching `name` and invoke its React onClick.
-  // List rows are bare DIVs (no role/data-name); structure is
+  // List rows are bare DIVs (no role/data-name); structure (TV 3.3.0) is
   //   <div>
-  //     <div.itemInfo-gisYB8vu> ← onClick handler lives here
-  //       <...title text...>Version: ...
+  //     <div.itemRow-<hash>>
+  //       <span.favorite-<hash> onClick>      ← favorite star, FIRST in DOM order
+  //       <div.itemInfo-<hash> onClick>       ← the real "open script" handler
+  //       <span.removeButton-<hash> onClick>  ← delete button
   //     </div>
-  //     <span.favorite-_FRQhM5Y onClick> <span.button-... onClick onMouseDown>
   //   </div>
+  // CSS-module hashes drift across TV releases (3.2.0 shipped
+  // itemInfo-gisYB8vu, 3.3.0 shipped itemInfo-NICszPfu), so match on the
+  // stable class PREFIX, never a full hashed name. The old exact-hash
+  // selector missing silently routed clicks to the "first descendant with
+  // a React onClick" fallback — which is the favorite star, so the click
+  // "succeeded" while the editor binding never changed (the 2026-07/08
+  // bind-stuck fault). The fallback below now also excludes the
+  // favorite/remove buttons so it can never misfire that way again.
   // Match the title portion (text before "Version:") for exact equality
   // so "Foo" doesn't accidentally select "Foo v2".
   const clickResult = await evaluate(`(function() {
     var dialog = document.querySelector('[data-name="open-user-script-dialog"]');
     if (!dialog) return { error: 'dialog missing after search' };
-    var listContainer = dialog.querySelector('.list-AhaeiE0y') || dialog.querySelector('[class*="list-AhaeiE0y"]');
+    var listContainer = dialog.querySelector('div[class^="list-"]') || dialog.querySelector('div[class*=" list-"]');
     var itemsRoot = listContainer && listContainer.firstElementChild;
     var items = itemsRoot ? Array.prototype.slice.call(itemsRoot.children) : [];
     if (items.length === 0) return { error: 'no_results_in_picker', searched: ${escapedName} };
@@ -1266,12 +1277,17 @@ export async function switchScript({ name, _deps }) {
       };
     }
 
-    var info = match.querySelector('.itemInfo-gisYB8vu');
+    var info = match.querySelector('[class*="itemInfo"]');
     if (!info) {
-      // fallback: first descendant carrying a React onClick
+      // fallback: first descendant carrying a React onClick that is NOT the
+      // favorite star or the remove/delete button — those also carry onClick
+      // and the favorite star comes FIRST in DOM order, so an unfiltered
+      // scan silently toggles the favorite instead of opening the script.
       var all = match.querySelectorAll('*');
       for (var j = 0; j < all.length; j++) {
         var el = all[j];
+        var cls = (el.className || '').toString();
+        if (/favorite|remove|delete/i.test(cls)) continue;
         var pk = Object.keys(el).find(function(k) { return k.indexOf('__reactProps$') === 0; });
         if (pk && el[pk] && typeof el[pk].onClick === 'function') { info = el; break; }
       }
