@@ -41,6 +41,36 @@ const FIND_MONACO = `
     function pickPineEditor(monaco) {
       try {
         var editors = monaco.editor.getEditors();
+
+        // TV 3.3.0 renders the Pine editor in one of two placements —
+        // docked bottom panel or floating dialog — and BOTH can be mounted
+        // at once, with the inactive one a store-detached zombie holding a
+        // stale buffer. The editor store's placement ("bottom" | "dialog")
+        // says which one is live; its container wrapper carries the class
+        // editorBaseLayoutContainer-<placement>-<hash>. Prefer that match
+        // absolutely: reading/writing the zombie's Monaco silently targets
+        // days-old content.
+        var placement = null;
+        try {
+          var api = window.TradingViewApi && typeof window.TradingViewApi.pineEditorTestApi === 'function'
+            ? window.TradingViewApi.pineEditorTestApi()
+            : null;
+          var pe = api && api._pineEditor;
+          if (pe && pe._placement != null) {
+            placement = typeof pe._placement === 'function' ? String(pe._placement()) : String(pe._placement);
+          }
+        } catch (e) {}
+        if (placement) {
+          for (var p = 0; p < editors.length; p++) {
+            var edp = editors[p];
+            var nodep = typeof edp.getContainerDomNode === 'function' ? edp.getContainerDomNode() : null;
+            if (nodep && document.body.contains(nodep) && nodep.closest
+                && nodep.closest('[class*="editorBaseLayoutContainer-' + placement + '"]')) {
+              return { editor: edp, env: { editor: monaco.editor } };
+            }
+          }
+        }
+
         for (var i = 0; i < editors.length; i++) {
           var ed = editors[i];
           var node = typeof ed.getContainerDomNode === 'function' ? ed.getContainerDomNode() : null;
@@ -151,12 +181,21 @@ const OPEN_PINE_PANEL = `
       '[aria-label="Pine"]',
       '[data-qa-id="legend-pine-action"]',
     ];
-    for (var i = 0; i < openers.length; i++) {
-      var el = document.querySelector(openers[i]);
-      if (el && el.offsetParent !== null) {
-        el.click();
-        actions.push('click:' + openers[i]);
-        break;
+    // Only fall back to clicking a toolbar opener when the bottomWidgetBar
+    // API was unavailable. On TV 3.3.0 pine-dialog-button opens the
+    // FLOATING-dialog presentation of the editor; clicking it while the
+    // docked bottom panel is (or is becoming) the active placement mounts
+    // a second, store-detached copy of the editor whose stale title button
+    // and stale Monaco buffer then shadow the live ones (the zombie-dialog
+    // layer of the 2026-07/08 bind-stuck fault).
+    if (actions.length === 0) {
+      for (var i = 0; i < openers.length; i++) {
+        var el = document.querySelector(openers[i]);
+        if (el && el.offsetParent !== null) {
+          el.click();
+          actions.push('click:' + openers[i]);
+          break;
+        }
       }
     }
     return actions.length ? actions.join('+') : null;
@@ -228,11 +267,41 @@ const MONACO_PINE_EDITOR_AVAILABLE = `
   })()
 `;
 
-// Authoritative "which saved script is the editor bound to" element. Its text
-// (an inner <h2> on newer builds) is the current script's title. Shared by
-// getSource, listScripts, and switchScript so the binding signal is read the
-// same way everywhere.
+// DOM element carrying the bound script's title. Only rendered by the
+// floating-dialog presentation of the editor on TV 3.3.0 — the docked
+// bottom panel has no title element at all — and a closed-then-reopened
+// dialog can keep rendering a STALE title detached from the store. Kept
+// only as the fallback signal inside CURRENT_SCRIPT_EXPR; never read it
+// directly for binding decisions.
 const TITLE_BTN_EXPR = `(document.querySelector('[data-qa-id="pine-script-title-button"]') || document.querySelector('[class*="nameButton"]'))`;
+
+// Authoritative "which saved script is the editor bound to" signal, shared
+// by getSource and switchScript so binding is read the same way everywhere.
+// The Pine editor's Redux store is the save-slot ground truth (it is what
+// pine_save / compile write against). The DOM title button is only a
+// fallback for builds without pineEditorTestApi: it exists solely in the
+// floating-dialog presentation and can survive as a zombie showing the
+// PREVIOUS script after the store has moved on — verifying against it made
+// successful switches look like failures for six straight days (2026-07-30
+// .. 08-04) while tv_reconnect could never help, because the stale DOM
+// isn't a connection problem.
+const CURRENT_SCRIPT_EXPR = `(function() {
+  try {
+    var api = window.TradingViewApi && typeof window.TradingViewApi.pineEditorTestApi === 'function'
+      ? window.TradingViewApi.pineEditorTestApi()
+      : null;
+    var store = api && api._pineEditor && api._pineEditor._editorStore;
+    var st = store && store._reduxState && typeof store._reduxState.getState === 'function'
+      ? store._reduxState.getState()
+      : null;
+    var n = st && st.script && st.script.scriptName;
+    if (n) return String(n).trim();
+  } catch (e) {}
+  var btn = ${TITLE_BTN_EXPR};
+  if (!btn) return null;
+  var h = btn.querySelector('h2');
+  return ((h || btn).textContent || '').trim() || null;
+})()`;
 
 /**
  * Opens the Pine Editor panel and waits for Monaco to become available.
@@ -468,20 +537,14 @@ export async function getSource({ _deps } = {}) {
     throw new Error('Monaco editor found but getValue() returned null.');
   }
 
-  // Read the title button — the authoritative "which saved script is this
-  // editor bound to" signal (same element switchScript verifies against).
-  // Callers use `current_script` to confirm the editor is bound to the
-  // intended script BEFORE writing, so a set_source/save can't land on the
-  // wrong slot. It is the editor binding, not the buffer's indicator() name.
+  // Read the authoritative "which saved script is this editor bound to"
+  // signal (same expression switchScript verifies against — Redux store
+  // first, DOM title button fallback). Callers use `current_script` to
+  // confirm the editor is bound to the intended script BEFORE writing, so
+  // a set_source/save can't land on the wrong slot. It is the editor
+  // binding, not the buffer's indicator() name.
   const { evaluate } = _resolve(_deps);
-  const currentScript = await evaluate(`
-    (function() {
-      var btn = ${TITLE_BTN_EXPR};
-      if (!btn) return null;
-      var h = btn.querySelector('h2');
-      return ((h || btn).textContent || '').trim() || null;
-    })()
-  `);
+  const currentScript = await evaluate(CURRENT_SCRIPT_EXPR);
 
   return {
     success: true,
@@ -624,12 +687,16 @@ export async function save({ _deps } = {}) {
   const editorReady = await ensurePineEditorOpen({ _deps });
   if (!editorReady) throw new Error('Could not open Pine Editor.');
 
-  // Focus the Monaco textarea before dispatching Ctrl+S — without this,
-  // the keystroke is delivered to whatever input had focus last (chart
-  // canvas, watchlist row, etc.) and TV either fires the wrong shortcut
-  // or no-ops while we still return `Ctrl+S_dispatched`.
+  // Focus the LIVE Pine Monaco (placement-aware FIND_MONACO pick) before
+  // dispatching Ctrl+S — without this, the keystroke is delivered to
+  // whatever input had focus last (chart canvas, watchlist row, or a
+  // stale zombie copy of the editor when both the docked and floating
+  // presentations are mounted) and TV either fires the wrong shortcut or
+  // no-ops while we still return `Ctrl+S_dispatched`.
   await evaluate(`
     (function() {
+      var m = ${FIND_MONACO};
+      if (m && m.editor && typeof m.editor.focus === 'function') { try { m.editor.focus(); return 'monaco'; } catch(e) {} }
       var ta = document.querySelector('.pine-editor-monaco textarea')
             || document.querySelector('[class*="pine-editor"] textarea')
             || document.querySelector('.monaco-editor textarea.inputarea');
@@ -1077,14 +1144,7 @@ export async function listScripts({ _deps } = {}) {
   let reliable = true;
   let warning;
   if (count === 0 && !scripts?.error) {
-    const boundScript = await evaluate(`
-      (function() {
-        var btn = ${TITLE_BTN_EXPR};
-        if (!btn) return null;
-        var h = btn.querySelector('h2');
-        return ((h || btn).textContent || '').trim() || null;
-      })()
-    `).catch(() => null);
+    const boundScript = await evaluate(CURRENT_SCRIPT_EXPR).catch(() => null);
     if (boundScript) {
       reliable = false;
       warning = `pine-facade returned 0 saved scripts, but the editor is bound to "${boundScript}" — the list is unreliable (transient/auth), NOT empty. Do not treat this as "no scripts exist" or create a new script.`;
@@ -1126,23 +1186,99 @@ export async function listScripts({ _deps } = {}) {
  *      isDefaultPrevented()).
  *   6. Close the dialog via mouse-event sequence on [data-qa-id="close"]
  *      (ESC is ignored by TV's dialog).
- *   7. Verify the title button now shows the requested name.
+ *   7. Verify the editor-store binding (CURRENT_SCRIPT_EXPR) now names the
+ *      requested script.
  */
 export async function switchScript({ name, _deps }) {
   const { evaluate, getClient } = _resolve(_deps);
   const editorReady = await ensurePineEditorOpen({ _deps });
   if (!editorReady) throw new Error('Could not open Pine Editor.');
 
-  const TITLE_BTN = TITLE_BTN_EXPR;
-
-  const currentBefore = await evaluate(`
-    (function() {
-      var btn = ${TITLE_BTN};
-      return btn ? (btn.textContent || '').trim() : null;
-    })()
-  `);
+  const currentBefore = await evaluate(CURRENT_SCRIPT_EXPR);
   if (currentBefore === name) {
     return { success: true, requested: name, current: name, shortCircuited: true };
+  }
+
+  // Preferred path: TV's pineEditorTestApi — the same Redux
+  // fetchAndOpenScript action File → Open dispatches. It rebinds the
+  // editor's save slot atomically with NO picker DOM involved. The picker
+  // flow below is kept only as a fallback for builds without the test API:
+  // its hashed CSS classes drift per TV release and its row onClick can
+  // silently no-op (the 2026-07/08 bind-stuck fault — 6 consecutive daily
+  // failures that reconnect+retry never cleared).
+  //
+  // Fire-and-forget + poll, NOT evaluateAsync: promises minted inside
+  // TV's editor bundle resolve in a different V8 context, and CDP's
+  // awaitPromise silently yields `undefined` for them — awaiting the
+  // openEditor()/openScript() chain always "failed" even when the switch
+  // actually landed. The page stashes the outcome on a window token and
+  // the client polls it alongside the store binding.
+  const escapedTarget = JSON.stringify(name);
+  const token = `__tvSwitchScript_${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+  const kicked = await evaluate(`
+    (function() {
+      var target = ${escapedTarget};
+      var api = window.TradingViewApi && typeof window.TradingViewApi.pineEditorTestApi === 'function'
+        ? window.TradingViewApi.pineEditorTestApi()
+        : null;
+      if (!api || typeof api.openScript !== 'function' || typeof api.openEditor !== 'function') {
+        return 'no_test_api';
+      }
+      window.${token} = { state: 'pending' };
+      fetch('https://pine-facade.tradingview.com/pine-facade/list/?filter=saved', { credentials: 'include' })
+        .then(function(r) { return r.json(); })
+        .then(function(list) {
+          if (!Array.isArray(list)) { window.${token} = { state: 'error', reason: 'bad_list' }; return; }
+          var match = null;
+          for (var i = 0; i < list.length; i++) {
+            var sn = (list[i].scriptName || '').trim();
+            var st = (list[i].scriptTitle || '').trim();
+            if (sn === target || st === target) { match = list[i]; break; }
+          }
+          if (!match) {
+            window.${token} = { state: 'error', reason: 'not_found', names: list.map(function(s) { return s.scriptName || s.scriptTitle; }) };
+            return;
+          }
+          var ver = (match.version == null) ? 1 : match.version;
+          return api.openEditor()
+            .then(function() { return api.openScript({ scriptIdPart: match.scriptIdPart, version: ver }); })
+            .then(function() { window.${token} = { state: 'done', version: ver }; })
+            .catch(function(e) { window.${token} = { state: 'error', reason: 'open_failed', detail: (e && e.message) || String(e) }; });
+        })
+        .catch(function(e) { window.${token} = { state: 'error', reason: 'fetch_failed', detail: e.message }; });
+      return 'started';
+    })()
+  `).catch(() => null);
+
+  let apiOutcome = null;
+  if (kicked === 'started') {
+    // openScript fetches the source over the network before rebinding, so
+    // give the store binding up to 15s (vs the picker poll's 2s). The
+    // store flipping to the requested name is the success signal — the
+    // token only reports errors and metadata.
+    for (let i = 0; i < 150; i++) {
+      const current = await evaluate(CURRENT_SCRIPT_EXPR);
+      if (current === name) {
+        try { apiOutcome = await evaluate(`JSON.stringify(window.${token} || null)`).then(JSON.parse); } catch { apiOutcome = null; }
+        await evaluate(`try { delete window.${token}; } catch (e) {}`).catch(() => {});
+        return {
+          success: true,
+          requested: name,
+          current,
+          matched_via: 'pine_editor_api',
+          version: apiOutcome && apiOutcome.version,
+        };
+      }
+      try { apiOutcome = await evaluate(`JSON.stringify(window.${token} || null)`).then(JSON.parse); } catch { apiOutcome = null; }
+      if (apiOutcome && apiOutcome.state === 'error') break;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    await evaluate(`try { delete window.${token}; } catch (e) {}`).catch(() => {});
+    if (apiOutcome && apiOutcome.reason === 'not_found') {
+      throw new Error(`Script "${name}" not found in your saved scripts. Available: ${(apiOutcome.names || []).join(', ')}`);
+    }
+    // Any other API failure (or a store that never flipped) falls through
+    // to the picker as a last resort rather than failing outright.
   }
 
   // Open the script picker. A blocking modal (e.g. an unsaved-changes prompt)
@@ -1324,17 +1460,12 @@ export async function switchScript({ name, _deps }) {
     throw new Error(`switchScript failed: ${clickResult.error}${clickResult.detail ? ' — ' + clickResult.detail : ''}`);
   }
 
-  // Wait for title-button text to reflect the new script (TV updates it
-  // after the load completes — Monaco setValue is sync, but title binding
+  // Wait for the store binding to reflect the new script (TV updates it
+  // after the load completes — Monaco setValue is sync, but the binding
   // goes through a redux dispatch).
   let currentName = null;
   for (let i = 0; i < 40; i++) {
-    currentName = await evaluate(`
-      (function() {
-        var btn = ${TITLE_BTN};
-        return btn ? (btn.textContent || '').trim() : null;
-      })()
-    `);
+    currentName = await evaluate(CURRENT_SCRIPT_EXPR);
     if (currentName === name) break;
     await new Promise(r => setTimeout(r, 50));
   }
@@ -1344,8 +1475,8 @@ export async function switchScript({ name, _deps }) {
 
   if (currentName !== name) {
     throw new Error(
-      `switchScript: clicked picker row but title button still shows "${currentName}" (expected "${name}"). ` +
-      `Source may have been updated; reload TV if title binding looks stuck.`
+      `switchScript: clicked picker row but the editor is still bound to "${currentName}" (expected "${name}"). ` +
+      `Nothing was written; retry or investigate with pine_get_source.`
     );
   }
 
