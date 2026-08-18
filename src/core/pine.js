@@ -3,7 +3,7 @@
  * All functions accept plain options objects and return plain JS objects.
  * They throw on error (callers catch and format).
  */
-import { evaluate as _evaluate, evaluateAsync as _evaluateAsync, evaluateChecked as _evaluateChecked, getClient as _getClient } from '../connection.js';
+import { evaluate as _evaluate, evaluateAsync as _evaluateAsync, evaluateChecked as _evaluateChecked, getClient as _getClient, dispatchClick, dispatchEscape } from '../connection.js';
 import { dismissBlockingDialogs } from './dialog.js';
 
 function _resolve(deps) {
@@ -13,6 +13,73 @@ function _resolve(deps) {
     evaluateChecked: deps?.evaluateChecked || _evaluateChecked,
     getClient: deps?.getClient || _getClient,
   };
+}
+
+// Function-declaration snippet: resolve the LIVE Pine editor container.
+// TV 3.3.0 mounts the editor in one of two placements — docked bottom panel
+// or floating dialog — and BOTH can stay mounted (and even both be VISIBLE)
+// at once, the inactive one a zombie holding a stale buffer, stale title
+// button, and dead action buttons. Placement from the editor store is
+// authoritative when available: a zombie dialog can sit visible on top of
+// the live docked panel (observed live 2026-08-18, dialog stuck on the
+// previous script while the store had moved on), so "visible dialog wins"
+// is only the last-resort heuristic for store-dead states.
+// Inject inside an IIFE and call findLivePineContainer().
+const FIND_LIVE_CONTAINER_FN = `
+  function findLivePineContainer() {
+    var placement = null;
+    try {
+      var api = window.TradingViewApi && typeof window.TradingViewApi.pineEditorTestApi === 'function'
+        ? window.TradingViewApi.pineEditorTestApi()
+        : null;
+      var pe = api && api._pineEditor;
+      if (pe && pe._placement != null) {
+        placement = typeof pe._placement === 'function' ? String(pe._placement.call(pe)) : String(pe._placement);
+      }
+    } catch (e) {}
+    var conts = document.querySelectorAll('[class*="editorBaseLayoutContainer-"]');
+    if (placement) {
+      for (var p = 0; p < conts.length; p++) {
+        if (conts[p].className.indexOf('editorBaseLayoutContainer-' + placement + '-') !== -1
+            && conts[p].offsetParent !== null) return conts[p];
+      }
+    }
+    var dialog = null, other = null;
+    for (var i = 0; i < conts.length; i++) {
+      var el = conts[i];
+      if (el.offsetParent === null) continue;
+      if (el.className.indexOf('-dialog-') !== -1) { if (!dialog) dialog = el; }
+      else if (!other) other = el;
+    }
+    return dialog || other || null;
+  }
+`;
+
+// Scalar snapshot of the Pine editor's Redux store — ground truth for
+// save-slot binding, save status, and on-chart state on TV 3.3.0. alive:false
+// on builds/states where pineEditorTestApi()._pineEditor is not populated
+// (it materializes once the editor has been opened via the test API/UI).
+const EDITOR_STORE_STATE_EXPR = `(function() {
+  try {
+    var api = window.TradingViewApi.pineEditorTestApi();
+    var st = api._pineEditor._editorStore._reduxState.getState();
+    return {
+      alive: true,
+      scriptName: (st.script && st.script.scriptName) || null,
+      version: (st.script && st.script.version) || null,
+      saveStatus: (st.saveScript && st.saveScript.status) || null,
+      isScriptOnChart: !!(st.ui && st.ui.isScriptOnChart),
+    };
+  } catch (e) { return { alive: false }; }
+})()`;
+
+// Platform-correct primary-shortcut modifier for CDP Input events: Meta (⌘,
+// bit 4) on macOS, Ctrl (bit 2) elsewhere. Ctrl+S / Ctrl+Enter are silent
+// no-ops in TV Desktop on a Mac — the exact mechanism behind pine_save
+// "succeeding" while the cloud version never bumped.
+async function _primaryModifier(evaluate) {
+  const plat = await evaluate('navigator.platform').catch(() => null);
+  return /mac/i.test(String(plat || '')) ? 4 : 2;
 }
 
 // ── Monaco finder (injected into TV page) ──
@@ -78,14 +145,43 @@ const FIND_MONACO = `
             return { editor: ed, env: { editor: monaco.editor } };
           }
         }
-        for (var j = 0; j < editors.length; j++) {
-          var ed2 = editors[j];
+        // TV 3.3.0: .pine-editor-monaco is gone and _pineEditor (placement
+        // source) is null, so this is the branch that actually runs. Prefer
+        // the editor inside the LIVE container (dialog wins over docked when
+        // both are visible) so reads/writes never target a zombie buffer.
+        var live = (function() {
+          var conts = document.querySelectorAll('[class*="editorBaseLayoutContainer-"]');
+          var dialog = null, other = null;
+          for (var k = 0; k < conts.length; k++) {
+            var el = conts[k];
+            if (el.offsetParent === null) continue;
+            if (el.className.indexOf('-dialog-') !== -1) { if (!dialog) dialog = el; }
+            else if (!other) other = el;
+          }
+          return dialog || other || null;
+        })();
+        if (live) {
+          for (var j = 0; j < editors.length; j++) {
+            var edL = editors[j];
+            var nodeL = typeof edL.getContainerDomNode === 'function' ? edL.getContainerDomNode() : null;
+            if (nodeL && live.contains(nodeL)) {
+              return { editor: edL, env: { editor: monaco.editor } };
+            }
+          }
+        }
+        for (var j2 = 0; j2 < editors.length; j2++) {
+          var ed2 = editors[j2];
           var node2 = typeof ed2.getContainerDomNode === 'function' ? ed2.getContainerDomNode() : null;
           if (node2 && document.body.contains(node2) && node2.offsetParent !== null) {
             return { editor: ed2, env: { editor: monaco.editor } };
           }
         }
-        if (editors.length > 0) return { editor: editors[0], env: { editor: monaco.editor } };
+        // NO editors[0] last resort. With every visibility check failed, the
+        // only remaining candidates are hidden zombies / detached internal
+        // editors — returning one made setSource silently write days-old
+        // slots while pine_get_source read the same wrong buffer back and
+        // "verified" it (the 2026-08 six-session save-no-op fault). Failing
+        // loudly here routes callers through ensurePineEditorOpen instead.
       } catch (e) {}
       return null;
     }
@@ -163,6 +259,20 @@ const FIND_MONACO = `
 const OPEN_PINE_PANEL = `
   (function() {
     var actions = [];
+    // TV 3.3.0 primary: pineEditorTestApi().openEditor() opens the editor
+    // in its STORE-BOUND placement (docked bottom by default) and populates
+    // _pineEditor. The toolbar pine-dialog-button below instead mounts the
+    // FLOATING dialog layer — which, when the real placement is the docked
+    // panel, is exactly the zombie-dialog machine. Prefer the API.
+    try {
+      var api = window.TradingViewApi && typeof window.TradingViewApi.pineEditorTestApi === 'function'
+        ? window.TradingViewApi.pineEditorTestApi()
+        : null;
+      if (api && typeof api.openEditor === 'function') {
+        api.openEditor();
+        actions.push('testApi.openEditor');
+      }
+    } catch (e) {}
     var bwb = window.TradingView && window.TradingView.bottomWidgetBar;
     if (bwb) {
       try {
@@ -256,11 +366,17 @@ const MONACO_PINE_EDITOR_AVAILABLE = `
       for (var i = 0; i < editors.length; i++) {
         var ed = editors[i];
         var node = typeof ed.getContainerDomNode === 'function' ? ed.getContainerDomNode() : null;
-        if (node && node.closest && node.closest('.pine-editor-monaco')) {
-          return true;
-        }
+        if (!node) continue;
+        if (node.closest && node.closest('.pine-editor-monaco')) return true;
+        // TV 3.3.0: .pine-editor-monaco is gone. Only a VISIBLE in-DOM
+        // editor counts as "open" — a bare in-memory instance also exists
+        // while the panel is collapsed, and treating that as ready let
+        // every pine op run against a closed editor with no Save /
+        // Add-to-chart buttons in the DOM (save/compile then fell back to
+        // wrong-modifier keyboard shortcuts and silently no-opped).
+        if (document.body.contains(node) && node.offsetParent !== null) return true;
       }
-      return editors.length > 0;
+      return false;
     } catch (e) {
       return false;
     }
@@ -273,7 +389,19 @@ const MONACO_PINE_EDITOR_AVAILABLE = `
 // dialog can keep rendering a STALE title detached from the store. Kept
 // only as the fallback signal inside CURRENT_SCRIPT_EXPR; never read it
 // directly for binding decisions.
-const TITLE_BTN_EXPR = `(document.querySelector('[data-qa-id="pine-script-title-button"]') || document.querySelector('[class*="nameButton"]'))`;
+// Scoped to the LIVE editor container when one is visible: a hidden zombie
+// dialog keeps its stale title button mounted, and a document-wide
+// querySelector happily returns it — the source of the recurring false
+// "pine_title mismatch / corruption" alarms. Document-wide lookup remains
+// only for builds/states with no recognizable container at all.
+const TITLE_BTN_EXPR = `(function() {
+  ${FIND_LIVE_CONTAINER_FN}
+  var live = findLivePineContainer();
+  if (live) {
+    return live.querySelector('[data-qa-id="pine-script-title-button"]') || live.querySelector('[class*="nameButton"]');
+  }
+  return document.querySelector('[data-qa-id="pine-script-title-button"]') || document.querySelector('[class*="nameButton"]');
+})()`;
 
 // Authoritative "which saved script is the editor bound to" signal, shared
 // by getSource and switchScript so binding is read the same way everywhere.
@@ -313,8 +441,36 @@ const CURRENT_SCRIPT_EXPR = `(function() {
  * where the pine-dialog-button takes longer than the prior 10s window to
  * register in the DOM.
  */
+// A visible floating-dialog editor while the store's placement is the docked
+// bottom panel is a ZOMBIE: its title, buffer, and buttons belong to a dead
+// presentation and shadow the live ones. Escape closes only the floating
+// layer (buffer content survives in the store-bound editor). Best-effort.
+async function _dismissZombiePineDialog(evaluate, getClient) {
+  for (let i = 0; i < 2; i++) {
+    const zombie = await evaluate(`
+      (function() {
+        try {
+          var api = window.TradingViewApi.pineEditorTestApi();
+          var pe = api._pineEditor;
+          if (!pe || pe._placement == null) return false;
+          var placement = typeof pe._placement === 'function' ? String(pe._placement.call(pe)) : String(pe._placement);
+          if (placement !== 'bottom') return false;
+          var dlg = document.querySelector('[class*="editorBaseLayoutContainer-dialog-"]');
+          return !!(dlg && dlg.offsetParent !== null);
+        } catch (e) { return false; }
+      })()
+    `).catch(() => false);
+    if (zombie !== true) return;
+    try {
+      const c = await getClient();
+      await dispatchEscape(c);
+    } catch { return; }
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+
 export async function ensurePineEditorOpen({ _deps } = {}) {
-  const { evaluate } = _resolve(_deps);
+  const { evaluate, getClient } = _resolve(_deps);
 
   // Cheap check first: is the dialog visible? Skips the heavier
   // FIND_MONACO walk in the common case.
@@ -325,7 +481,13 @@ export async function ensurePineEditorOpen({ _deps } = {}) {
     // is too long"). FIND_MONACO is still used inside IIFEs that consume
     // the editor without returning it across CDP.
     const monacoReady = await evaluate(MONACO_PINE_EDITOR_AVAILABLE);
-    if (monacoReady) return true;
+    if (monacoReady) {
+      await _dismissZombiePineDialog(evaluate, getClient);
+      // The zombie might have been the only VISIBLE editor — re-check, and
+      // fall through to the open flow (openEditor mounts the live docked
+      // panel) if dismissing it left nothing visible.
+      if (await evaluate(MONACO_PINE_EDITOR_AVAILABLE)) return true;
+    }
   }
 
   await evaluate(OPEN_PINE_PANEL);
@@ -333,11 +495,37 @@ export async function ensurePineEditorOpen({ _deps } = {}) {
   for (let i = 0; i < 100; i++) {
     await new Promise(r => setTimeout(r, 200));
     const ready = await evaluate(MONACO_PINE_EDITOR_AVAILABLE);
-    if (ready) return true;
+    if (ready) {
+      await _dismissZombiePineDialog(evaluate, getClient);
+      if (await evaluate(MONACO_PINE_EDITOR_AVAILABLE)) return true;
+      // Zombie closed and nothing live visible yet — keep polling; the
+      // periodic OPEN_PINE_PANEL below re-opens the store-bound placement.
+    }
     // Re-invoke the panel-open trigger every 2s — idempotent, no-op if
     // panel is already open, recovers if the panel self-closed.
     if (i > 0 && i % 10 === 0) {
       await evaluate(OPEN_PINE_PANEL);
+    }
+    // If programmatic clicks haven't opened anything after ~6s, escalate to
+    // a real CDP pointer click on the opener — some TV builds' React
+    // toolbar buttons ignore synthetic element.click() (same fault class as
+    // the watchlist dropdown button).
+    if (i === 30) {
+      try {
+        const rect = await evaluate(`
+          (function() {
+            var el = document.querySelector('[data-name="pine-dialog-button"]')
+                  || document.querySelector('[aria-label="Pine"]');
+            if (!el || el.offsetParent === null) return null;
+            var r = el.getBoundingClientRect();
+            return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+          })()
+        `);
+        if (rect) {
+          const c = await getClient();
+          await dispatchClick(c, rect.x, rect.y);
+        }
+      } catch { /* best-effort escalation */ }
     }
   }
   return false;
@@ -525,8 +713,15 @@ export async function getSource({ _deps } = {}) {
   // evaluateChecked (not evaluate): a large script's getValue() can exceed
   // CDP's silent-truncation threshold; the length checksum surfaces a cut-off
   // read as an error instead of returning a corrupted source.
+  // Prefer the store's _editorRef buffer — the exact buffer saveScript()
+  // commits — over a raw Monaco pick, which can resolve to a sibling
+  // instance holding different content (TV 3.3.0 mounts several).
   const source = await evaluateChecked(`
     (function() {
+      try {
+        var ref = window.TradingViewApi.pineEditorTestApi()._pineEditor._editorRef;
+        if (ref && ref.current && typeof ref.current.getValue === 'function') return ref.current.getValue();
+      } catch (e) {}
       var m = ${FIND_MONACO};
       if (!m) return null;
       return m.editor.getValue();
@@ -561,6 +756,49 @@ export async function setSource({ source, _deps }) {
   if (!editorReady) throw new Error('Could not open Pine Editor.');
 
   const escaped = JSON.stringify(source);
+
+  // Store-first path (TV 3.3.0): api.setEditorText() writes through TV's
+  // own _editorRef — the SAME reference saveScript() reads from. Writing
+  // Monaco directly (fallback below) can land in a sibling editor instance
+  // that _editorRef does not point at; the buffer then LOOKS right (and
+  // reads back right) while every subsequent save sees "no changes" and
+  // rejects — the persistent "version stuck" no-op save, root-caused live
+  // 2026-08-18.
+  const viaApi = await evaluate(`
+    (function() {
+      try {
+        var api = window.TradingViewApi.pineEditorTestApi();
+        if (api && api._pineEditor && typeof api.setEditorText === 'function') {
+          api.setEditorText(${escaped});
+          return true;
+        }
+      } catch (e) {}
+      return false;
+    })()
+  `).catch(() => false);
+  if (viaApi === true) {
+    // setEditorText applies asynchronously — verify by polling the ref's
+    // buffer until it matches what we sent. Compare EOL-normalized lengths:
+    // the editor may store CRLF sources with either convention.
+    const expectLen = source.replace(/\r\n/g, '\n').length;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const matched = await evaluate(`
+        (function() {
+          try {
+            var ref = window.TradingViewApi.pineEditorTestApi()._pineEditor._editorRef;
+            var v = ref && ref.current && typeof ref.current.getValue === 'function' ? ref.current.getValue() : null;
+            return v !== null && v.replace(/\\r\\n/g, '\\n').length === ${expectLen};
+          } catch (e) { return false; }
+        })()
+      `).catch(() => false);
+      if (matched === true) {
+        return { success: true, lines_set: source.split('\n').length, method: 'api_setEditorText' };
+      }
+      await new Promise(r => setTimeout(r, 200));
+    }
+    throw new Error('pine_set_source: setEditorText did not settle within 15s (editor ref buffer never matched the injected source).');
+  }
 
   // Monaco setValue() is synchronous and can freeze the renderer on large
   // scripts, deadlocking the CDP evaluate() round-trip. Run the work via
@@ -619,7 +857,18 @@ export async function compile({ _deps } = {}) {
 
   const clicked = await evaluate(`
     (function() {
-      var btns = document.querySelectorAll('button');
+      ${FIND_LIVE_CONTAINER_FN}
+      // Scope to the LIVE editor container when present — a hidden zombie
+      // copy of the editor keeps identically-labeled (dead) buttons in the
+      // DOM, and a document-wide scan can click those instead.
+      var scope = findLivePineContainer() || document;
+      var qa = scope.querySelector('[data-qa-id="add-script-to-chart"]');
+      if (qa && qa.offsetParent !== null) {
+        qa.click();
+        var t = qa.getAttribute('title') || '';
+        return /update on chart/i.test(t) ? 'Update on chart' : 'Add to chart';
+      }
+      var btns = scope.querySelectorAll('button');
       var fallback = null;
       var fallbackLabel = null;
       var saveBtn = null;
@@ -647,8 +896,10 @@ export async function compile({ _deps } = {}) {
   `);
 
   if (!clicked) {
+    // Platform-correct modifier: ⌘Enter on macOS, Ctrl+Enter elsewhere.
+    const mod = await _primaryModifier(evaluate);
     const c = await getClient();
-    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: mod, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
   }
 
@@ -682,32 +933,139 @@ export async function getErrors({ _deps } = {}) {
   };
 }
 
+// Read the live editor's save-state signals: the stable
+// [data-qa-id="pine-script-save-button"] whose label toggles "Save"
+// (dirty) → "Saved" (clean), and the version widget ("103 ∙ Today, 06:37").
+// Both live ONLY inside the visible container — scoping there keeps zombies
+// out of the reading. Returns nulls on builds without these elements.
+const SAVE_STATE_EXPR = `(function() {
+  ${FIND_LIVE_CONTAINER_FN}
+  var live = findLivePineContainer();
+  if (!live) return { container: false, saveLabel: null, version: null };
+  var saveBtn = live.querySelector('[data-qa-id="pine-script-save-button"]');
+  var label = saveBtn ? (saveBtn.textContent || '').trim() : null;
+  var version = null;
+  var btns = live.querySelectorAll('button, [role="button"]');
+  for (var i = 0; i < btns.length; i++) {
+    var t = (btns[i].textContent || '').trim();
+    var m = t.match(/^(\\d+)\\s*[\\u2219\\u2022\\u00b7]/);
+    if (m) { version = parseInt(m[1], 10); break; }
+  }
+  return { container: true, hasSaveButton: !!saveBtn, saveLabel: label, version: version };
+})()`;
+
 export async function save({ _deps } = {}) {
   const { evaluate, getClient } = _resolve(_deps);
   const editorReady = await ensurePineEditorOpen({ _deps });
   if (!editorReady) throw new Error('Could not open Pine Editor.');
 
-  // Focus the LIVE Pine Monaco (placement-aware FIND_MONACO pick) before
-  // dispatching Ctrl+S — without this, the keystroke is delivered to
-  // whatever input had focus last (chart canvas, watchlist row, or a
-  // stale zombie copy of the editor when both the docked and floating
-  // presentations are mounted) and TV either fires the wrong shortcut or
-  // no-ops while we still return `Ctrl+S_dispatched`.
-  await evaluate(`
+  // Store-first path (TV 3.3.0): api.saveScript() dispatches the same Redux
+  // action as the UI Save button and works in BOTH placements — the docked
+  // bottom panel renders NO save button at all, so the DOM path below can
+  // never cover it. Verified via state.saveScript.status.
+  const store = await evaluate(EDITOR_STORE_STATE_EXPR).catch(() => null);
+  if (store && store.alive) {
+    const kicked = await evaluate(`
+      (function() {
+        try {
+          var api = window.TradingViewApi.pineEditorTestApi();
+          if (typeof api.saveScript !== 'function') return 'no_fn';
+          // No-change guard: saveScript() REJECTS a save when the buffer is
+          // identical to the last saved source (state.saveScript.status goes
+          // to "error", observed live 2026-08-18). Compare the live buffer
+          // against scriptDiff.originalSource and skip the kick when clean.
+          try {
+            var st = api._pineEditor._editorStore._reduxState.getState();
+            var orig = st.scriptDiff && st.scriptDiff.originalSource;
+            // Compare the buffer saveScript() itself reads (_editorRef) —
+            // not a raw Monaco pick, which can be a sibling instance.
+            var ref = api._pineEditor._editorRef;
+            var cur = ref && ref.current && typeof ref.current.getValue === 'function' ? ref.current.getValue() : null;
+            if (cur == null) {
+              var m = ${FIND_MONACO};
+              cur = m && m.editor.getModel && m.editor.getModel() ? m.editor.getModel().getValue() : null;
+            }
+            if (orig != null && cur != null && orig === cur) return 'clean';
+          } catch (e) {}
+          api.saveScript();
+          return 'started';
+        } catch (e) { return 'error:' + ((e && e.message) || String(e)); }
+      })()
+    `).catch(e => 'error:' + e.message);
+    if (kicked === 'clean') {
+      return {
+        success: true,
+        action: 'already_saved',
+        verified: true,
+        script: store.scriptName,
+        version_before: store.version,
+        version_after: store.version,
+      };
+    }
+    if (kicked === 'started') {
+      // Give the async save a beat to leave "saved" before polling for it,
+      // so an in-flight save isn't mistaken for an already-clean state.
+      await new Promise(r => setTimeout(r, 600));
+      let after = null;
+      let verified = false;
+      for (let i = 0; i < 25; i++) {
+        after = await evaluate(EDITOR_STORE_STATE_EXPR).catch(() => null);
+        if (after && after.alive && after.saveStatus === 'saved') { verified = true; break; }
+        await new Promise(r => setTimeout(r, 400));
+      }
+      const result = {
+        success: verified,
+        action: 'api_saveScript',
+        verified,
+        script: (after && after.scriptName) || store.scriptName,
+        version_before: store.version,
+        version_after: after ? after.version : null,
+      };
+      if (!verified) {
+        result.warning = `saveScript() did not reach status "saved" within 10s (status: ${after && after.saveStatus}).`;
+      }
+      return result;
+    }
+    // Kick failed — fall through to the DOM/button path.
+  }
+
+  const stateBefore = await evaluate(SAVE_STATE_EXPR).catch(() => null);
+
+  // Preferred path (TV 3.3.0+): click the editor's own Save button, scoped
+  // to the LIVE container. Deterministic — no focus or keymap dependency.
+  const buttonClicked = await evaluate(`
     (function() {
-      var m = ${FIND_MONACO};
-      if (m && m.editor && typeof m.editor.focus === 'function') { try { m.editor.focus(); return 'monaco'; } catch(e) {} }
-      var ta = document.querySelector('.pine-editor-monaco textarea')
-            || document.querySelector('[class*="pine-editor"] textarea')
-            || document.querySelector('.monaco-editor textarea.inputarea');
-      if (ta && typeof ta.focus === 'function') { try { ta.focus(); } catch(e) {} }
-      return !!ta;
+      ${FIND_LIVE_CONTAINER_FN}
+      var live = findLivePineContainer();
+      if (!live) return false;
+      var btn = live.querySelector('[data-qa-id="pine-script-save-button"]');
+      if (!btn) return false;
+      btn.click();
+      return true;
     })()
   `);
 
-  const c = await getClient();
-  await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
-  await c.Input.dispatchKeyEvent({ type: 'keyUp', modifiers: 2, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
+  if (!buttonClicked) {
+    // Fallback for builds without the save button: keyboard shortcut with
+    // the PLATFORM-CORRECT modifier. The previous hardcoded Ctrl+S was a
+    // silent no-op on macOS (TV binds ⌘S) — the six-session save-no-op.
+    // Focus the live Monaco first so the keystroke lands in the editor.
+    await evaluate(`
+      (function() {
+        var m = ${FIND_MONACO};
+        if (m && m.editor && typeof m.editor.focus === 'function') { try { m.editor.focus(); return 'monaco'; } catch(e) {} }
+        var ta = document.querySelector('.pine-editor-monaco textarea')
+              || document.querySelector('[class*="pine-editor"] textarea')
+              || document.querySelector('.monaco-editor textarea.inputarea');
+        if (ta && typeof ta.focus === 'function') { try { ta.focus(); } catch(e) {} }
+        return !!ta;
+      })()
+    `);
+    const mod = await _primaryModifier(evaluate);
+    const c = await getClient();
+    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: mod, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
+    await c.Input.dispatchKeyEvent({ type: 'keyUp', modifiers: mod, key: 's', code: 'KeyS', windowsVirtualKeyCode: 83 });
+  }
   await new Promise(r => setTimeout(r, 800));
 
   // Handle "Save Script" name dialog that appears for new/unsaved scripts
@@ -730,7 +1088,33 @@ export async function save({ _deps } = {}) {
 
   if (dialogHandled) await new Promise(r => setTimeout(r, 500));
 
-  return { success: true, action: dialogHandled ? 'saved_with_dialog' : 'Ctrl+S_dispatched' };
+  // Honest verification: poll the live container's save-state until the
+  // Save button flips to "Saved" (cloud commit landed). Where the signals
+  // exist, report verified true/false instead of the old fire-and-forget
+  // "Ctrl+S_dispatched" success that masked six sessions of no-op saves.
+  let stateAfter = null;
+  let verified = null;
+  const hadSignals = stateBefore && stateBefore.hasSaveButton;
+  for (let i = 0; i < 25; i++) {
+    stateAfter = await evaluate(SAVE_STATE_EXPR).catch(() => null);
+    if (stateAfter && stateAfter.hasSaveButton) {
+      if (/saved/i.test(stateAfter.saveLabel || '')) { verified = true; break; }
+      verified = false;
+    }
+    await new Promise(r => setTimeout(r, 400));
+  }
+
+  const result = {
+    success: hadSignals ? verified !== false : true,
+    action: dialogHandled ? 'saved_with_dialog' : (buttonClicked ? 'save_button_clicked' : 'save_shortcut_dispatched'),
+    verified: hadSignals ? !!verified : null,
+    version_before: stateBefore ? stateBefore.version : null,
+    version_after: stateAfter ? stateAfter.version : null,
+  };
+  if (hadSignals && verified === false) {
+    result.warning = `Save did not verify: save button still shows "${stateAfter && stateAfter.saveLabel}" after 10s (version ${result.version_before} → ${result.version_after}).`;
+  }
+  return result;
 }
 
 export async function getConsole({ _deps } = {}) {
@@ -808,24 +1192,42 @@ export async function smartCompile({ _deps } = {}) {
     })()
   `);
 
-  // Also read the Pine editor's current script title so we can match
-  // it against newly-added studies. Lives in [data-qa-id="pine-script-title-button"].
-  const pineTitleBefore = await evaluate(`
+  // Read the bound script's title for matching against newly-added studies.
+  // CURRENT_SCRIPT_EXPR is store-first with a LIVE-container-scoped title
+  // button fallback. The previous document-wide read of
+  // [data-qa-id="pine-script-title-button"] returned a hidden zombie
+  // dialog's STALE title whenever one was mounted — the recurring false
+  // "pine_title mismatch / corruption" alarm.
+  const pineTitleBefore = await evaluate(CURRENT_SCRIPT_EXPR);
+
+  // Store-first dispatch (TV 3.3.0): addScriptOnChart / updateScriptOnChart
+  // are the same Redux actions the buttons fire, work in both placements
+  // (the docked panel renders NO add-to-chart button), and cannot hit a
+  // zombie presentation's dead button. ui.isScriptOnChart picks add vs
+  // update. DOM click below stays as the store-dead fallback.
+  let buttonClicked = await evaluate(`
     (function() {
       try {
-        var btn = document.querySelector('[data-qa-id="pine-script-title-button"]');
-        if (!btn) return null;
-        var h2 = btn.querySelector('h2') || btn;
-        return (h2.textContent || '').trim() || null;
-      } catch(e) { return null; }
+        var api = window.TradingViewApi.pineEditorTestApi();
+        var st = api._pineEditor._editorStore._reduxState.getState();
+        var onChart = !!(st.ui && st.ui.isScriptOnChart);
+        if (onChart && typeof api.updateScriptOnChart === 'function') { api.updateScriptOnChart(); return 'api:updateScriptOnChart'; }
+        if (!onChart && typeof api.addScriptOnChart === 'function') { api.addScriptOnChart(); return 'api:addScriptOnChart'; }
+        return null;
+      } catch (e) { return null; }
     })()
-  `);
+  `).catch(() => null);
+  if (typeof buttonClicked !== 'string' || buttonClicked.indexOf('api:') !== 0) buttonClicked = null;
 
-  const buttonClicked = await evaluate(`
+  if (!buttonClicked) buttonClicked = await evaluate(`
     (function() {
+      ${FIND_LIVE_CONTAINER_FN}
+      // Scope to the LIVE editor container when present — a zombie copy of
+      // the editor keeps identically-labeled (dead) buttons mounted.
+      var scope = findLivePineContainer() || document;
       // Fast path: TV's stable selector. Survives icon-only button refactors
       // because data-qa-id is a test/QA attribute, not styling.
-      var qa = document.querySelector('[data-qa-id="add-script-to-chart"]');
+      var qa = scope.querySelector('[data-qa-id="add-script-to-chart"]');
       if (qa && qa.offsetParent !== null) {
         qa.click();
         var t = qa.getAttribute('title') || '';
@@ -865,8 +1267,10 @@ export async function smartCompile({ _deps } = {}) {
   `);
 
   if (!buttonClicked) {
+    // Platform-correct modifier: ⌘Enter on macOS, Ctrl+Enter elsewhere.
+    const mod = await _primaryModifier(evaluate);
     const c = await getClient();
-    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: 2, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    await c.Input.dispatchKeyEvent({ type: 'keyDown', modifiers: mod, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
     await c.Input.dispatchKeyEvent({ type: 'keyUp', key: 'Enter', code: 'Enter' });
   }
 

@@ -51,6 +51,24 @@ export async function openWatchlistMenu({ _deps } = {}) {
   const { evaluate, getClient } = _resolve(_deps);
   const c = await getClient();
 
+  // A visible floating Pine editor dialog is MODAL: it swallows the CDP
+  // pointer clicks aimed at the watchlist panel, so the dropdown never
+  // renders and every menu-driven op (share link, upload, alerts) fails
+  // with "menu item not found". Pine flows routinely leave this dialog
+  // open, so close it first (Escape — buffer content survives, only the
+  // floating presentation closes). Verified live on TV 3.3.0 (2026-08-18).
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const pineDialogVisible = await evaluate(`
+      (function() {
+        var d = document.querySelector('[data-qa-id="pine-editor-dialog"]');
+        return !!(d && d.offsetParent !== null);
+      })()
+    `);
+    if (!pineDialogVisible) break;
+    await dispatchEscape(c);
+    await new Promise(r => setTimeout(r, 400));
+  }
+
   // Locate the dropdown button's center. A programmatic btn.click() does NOT
   // reliably open TradingView's React dropdown — only a real CDP pointer click
   // (dispatchClick) does — so we click by coordinate below.

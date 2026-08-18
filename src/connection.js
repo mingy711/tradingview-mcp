@@ -370,29 +370,70 @@ export async function evaluate(expression, opts = {}) {
   return result.result?.value;
 }
 
-export async function evaluateAsync(expression) {
+export async function evaluateAsync(expression, { timeoutMs = 30000 } = {}) {
   if (_testOverrides?.evaluateAsync) return _testOverrides.evaluateAsync(expression);
 
+  // Two hardenings over the original awaitPromise one-liner:
+  //
+  // 1. ASI guard (the actual "0 saved scripts" / pine_open "no result
+  //    returned" root cause, found live 2026-08-18): the wrapper emitted
+  //    `return ${expression}` and every multi-line caller's expression
+  //    starts with a newline — automatic semicolon insertion turned that
+  //    into `return;` and the whole chain resolved `undefined`. The
+  //    expression is now parenthesized.
+  // 2. Token-poll instead of CDP awaitPromise: promises minted inside TV's
+  //    bundles can resolve in a different V8 context where awaitPromise
+  //    yields `undefined` (see switchScript's editor-API kick, which
+  //    already uses this pattern). Polling a window token with plain
+  //    evaluate()s sidesteps that, adds a real timeout, and surfaces page
+  //    rejections as errors. The resolved value is JSON.stringify'd on the
+  //    page side so CDP only ever serializes a flat string.
   const token = `__evaluateAsyncPromise_${Date.now()}_${Math.floor(Math.random() * 1000000)}`;
-  const wrappedExpression = `
+  await evaluate(`
     (function() {
+      window.${token} = { state: 'pending' };
       try {
-        window.${token} = Promise.resolve().then(async () => {
-          return ${expression}
-          ;
+        Promise.resolve().then(async () => {
+          return (
+${expression}
+          );
+        }).then(function(v) {
+          var payload;
+          try { payload = JSON.stringify(v === undefined ? null : v); }
+          catch (e) { window.${token} = { state: 'error', message: 'evaluateAsync: result not JSON-serializable: ' + ((e && e.message) || String(e)) }; return; }
+          window.${token} = { state: 'done', json: payload };
+        }).catch(function(e) {
+          window.${token} = { state: 'error', message: (e && e.message) || String(e) };
         });
-        window.${token}.finally(function() {
-          setTimeout(function() {
-            try { delete window.${token}; } catch(e) {}
-          }, 1000);
-        });
-        return window.${token};
       } catch (e) {
-        return Promise.reject(e);
+        window.${token} = { state: 'error', message: (e && e.message) || String(e) };
       }
+      return true;
     })()
-  `;
-  return evaluate(wrappedExpression, { awaitPromise: true });
+  `);
+
+  const started = Date.now();
+  try {
+    while (Date.now() - started < timeoutMs) {
+      const state = await evaluate(`window.${token} && window.${token}.state`);
+      if (state === 'done') {
+        const json = await evaluate(`window.${token}.json`);
+        return json === undefined || json === null ? undefined : JSON.parse(json);
+      }
+      if (state === 'error') {
+        const message = await evaluate(`window.${token}.message`);
+        throw new Error(`JS evaluation error: ${message}`);
+      }
+      if (state === undefined || state === null) {
+        // Token vanished (page navigation / reload) — nothing to wait on.
+        throw new Error('evaluateAsync: result token lost (page reloaded?)');
+      }
+      await new Promise(r => setTimeout(r, 150));
+    }
+    throw new Error(`evaluateAsync: timed out after ${timeoutMs}ms waiting for the page promise`);
+  } finally {
+    await evaluate(`try { delete window.${token}; } catch (e) {} true`).catch(() => {});
+  }
 }
 
 /**

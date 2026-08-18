@@ -8,6 +8,28 @@ import assert from 'node:assert/strict';
 import { installCdpMocks, resetCdpMocks, cleanupConnection, fakeCdpClient } from '../helpers/mock-cdp.js';
 import * as pine from '../../src/core/pine.js';
 
+/**
+ * Content-aware evaluate() mock for the TV 3.3.0 expression set. Keys on
+ * distinctive substrings of the injected page expressions instead of call
+ * ordinals, so inserting a new probe into a flow doesn't break every
+ * downstream test. `overrides` entries win over the built-in defaults and
+ * are checked in insertion order; values may be functions (expr, state).
+ */
+function tvEvaluateMock(overrides = {}) {
+  const state = { studiesCall: 0, currentScriptCall: 0 };
+  return async (expr) => {
+    const e = String(expr);
+    for (const [key, val] of Object.entries(overrides)) {
+      if (e.includes(key)) return typeof val === 'function' ? val(e, state) : val;
+    }
+    if (e.includes('pine-editor-dialog') && e.includes('offsetParent')) return true;  // editor-open probe
+    if (e.includes('extractIfNeeded')) return true;                                    // Monaco available
+    if (e.includes('editorBaseLayoutContainer-dialog-') && e.includes('_placement')) return false; // no zombie dialog
+    if (e.includes('navigator.platform')) return 'MacIntel';
+    return undefined;
+  };
+}
+
 describe('core/pine.js — smoke', () => {
   afterEach(() => resetCdpMocks());
   after(cleanupConnection);
@@ -66,11 +88,9 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_compile_smoke_buttonFound', async () => {
-    // Call 1: ensurePineEditorOpen → true
-    // Call 2: click button → returns label
-    let call = 0;
     installCdpMocks({
-      evaluate: async () => (++call <= 2 ? true : 'Save and add to chart'),
+      getClient: async () => fakeCdpClient(),
+      evaluate: tvEvaluateMock({ 'add-script-to-chart': 'Save and add to chart' }),
     });
     const r = await pine.compile();
     assert.equal(r.success, true);
@@ -78,13 +98,16 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_compile_smoke_keyboardFallback', async () => {
-    let call = 0;
+    const client = fakeCdpClient();
     installCdpMocks({
-      getClient: async () => fakeCdpClient(),
-      evaluate: async () => (++call <= 2 ? true : null),
+      getClient: async () => client,
+      evaluate: tvEvaluateMock({ 'add-script-to-chart': null }),
     });
     const r = await pine.compile();
     assert.equal(r.button_clicked, 'keyboard_shortcut');
+    // macOS: the fallback must dispatch ⌘Enter (modifiers 4), not Ctrl.
+    assert.ok(client.log.some(e => e.key === 'Enter' && e.modifiers === 4),
+      'expected Meta-modifier Enter dispatch');
   });
 
   it('test_getErrors_smoke', async () => {
@@ -101,14 +124,51 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_save_smoke', async () => {
-    let call = 0;
+    // TV 3.3.0 path: save() clicks [data-qa-id="pine-script-save-button"] in
+    // the live container and verifies the label flips "Save" → "Saved".
+    // Content-aware mock (not call ordinals): SAVE_STATE_EXPR is recognized
+    // by its 'hasSaveButton' payload key, the click expr by the qa id.
+    let clicked = false;
     installCdpMocks({
       getClient: async () => fakeCdpClient(),
-      evaluate: async () => (++call <= 2 ? true : false),  // no save-dialog
+      evaluate: async (expr) => {
+        const e = String(expr);
+        if (e.includes('hasSaveButton')) {
+          return { container: true, hasSaveButton: true, saveLabel: clicked ? 'Saved' : 'Save', version: clicked ? 40 : 39 };
+        }
+        if (e.includes('pine-script-save-button')) { clicked = true; return true; }
+        if (e.includes('pine-editor-dialog') || e.includes('extractIfNeeded')) return true; // editor-open probes
+        return false;  // no save-name dialog
+      },
     });
     const r = await pine.save();
     assert.equal(r.success, true);
-    assert.equal(r.action, 'Ctrl+S_dispatched');
+    assert.equal(r.action, 'save_button_clicked');
+    assert.equal(r.verified, true);
+    assert.equal(r.version_before, 39);
+    assert.equal(r.version_after, 40);
+  });
+
+  it('test_save_smoke_unverified_warns', async () => {
+    // Save button exists but never flips to "Saved" → success:false + warning
+    // instead of the old fire-and-forget success. Poll is 25 × 400ms; the
+    // mock keeps saveLabel at "Save" throughout.
+    installCdpMocks({
+      getClient: async () => fakeCdpClient(),
+      evaluate: async (expr) => {
+        const e = String(expr);
+        if (e.includes('hasSaveButton')) {
+          return { container: true, hasSaveButton: true, saveLabel: 'Save', version: 39 };
+        }
+        if (e.includes('pine-script-save-button')) return true;
+        if (e.includes('pine-editor-dialog') || e.includes('extractIfNeeded')) return true;
+        return false;
+      },
+    });
+    const r = await pine.save();
+    assert.equal(r.success, false);
+    assert.equal(r.verified, false);
+    assert.match(r.warning, /did not verify/);
   });
 
   it('test_getConsole_smoke', async () => {
@@ -124,23 +184,16 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_smartCompile_smoke', async () => {
-    let call = 0;
     installCdpMocks({
-      evaluate: async () => {
-        call++;
-        if (call === 1) return true;    // PINE_EDITOR_DIALOG_PRESENT
-        if (call === 2) return true;    // FIND_MONACO (ensurePineEditorOpen fast-path)
-        if (call === 3) return [        // studiesBefore (array form)
-          { id: 's1', name: 'RSI' },
-        ];
-        if (call === 4) return 'My Strategy'; // pineTitleBefore
-        if (call === 5) return 'Add to chart'; // button click
-        if (call === 6) return [];      // errors after
-        return [                          // studiesAfter
-          { id: 's1', name: 'RSI' },
-          { id: 's2', name: 'My Strategy' },
-        ];
-      },
+      evaluate: tvEvaluateMock({
+        'getAllStudies': (e, s) => (++s.studiesCall === 1
+          ? [{ id: 's1', name: 'RSI' }]
+          : [{ id: 's1', name: 'RSI' }, { id: 's2', name: 'My Strategy' }]),
+        'nameButton': 'My Strategy',            // CURRENT_SCRIPT_EXPR (pine_title)
+        'updateScriptOnChart': null,            // store-API dispatch unavailable → DOM path
+        'getModelMarkers': [],                  // errors
+        'add-script-to-chart': 'Add to chart',  // DOM click
+      }),
     });
     const r = await pine.smartCompile();
     assert.equal(r.success, true);
@@ -151,25 +204,38 @@ describe('core/pine.js — smoke', () => {
     assert.equal(r.matched_study.id, 's2');
   });
 
+  it('test_smartCompile_smoke_store_api_dispatch', async () => {
+    // TV 3.3.0 store path: addScriptOnChart fires via the editor test API —
+    // no DOM button involved, works in the button-less docked placement.
+    installCdpMocks({
+      evaluate: tvEvaluateMock({
+        'getAllStudies': (e, s) => (++s.studiesCall === 1
+          ? [{ id: 's1', name: 'RSI' }]
+          : [{ id: 's1', name: 'RSI' }, { id: 's2', name: 'My Strategy' }]),
+        'nameButton': 'My Strategy',
+        'updateScriptOnChart': 'api:addScriptOnChart',
+        'getModelMarkers': [],
+      }),
+    });
+    const r = await pine.smartCompile();
+    assert.equal(r.button_clicked, 'api:addScriptOnChart');
+    assert.equal(r.study_added, true);
+  });
+
   it('test_smartCompile_smoke_rejects_unrelated_concurrent_add', async () => {
     // PasanteAdmin honest-success: a NEW study appeared but its name
     // doesn't match the Pine editor title — must NOT report study_added.
-    let call = 0;
     installCdpMocks({
-      evaluate: async () => {
-        call++;
-        if (call === 1) return true;    // PINE_EDITOR_DIALOG_PRESENT
-        if (call === 2) return true;    // FIND_MONACO
-        if (call === 3) return [{ id: 's1', name: 'RSI' }];
-        if (call === 4) return 'My Strategy'; // editor has My Strategy open
-        if (call === 5) return 'Add to chart';
-        if (call === 6) return [];
-        // After: My Strategy did NOT land; user added MACD concurrently
-        return [
-          { id: 's1', name: 'RSI' },
-          { id: 's3', name: 'MACD' },
-        ];
-      },
+      evaluate: tvEvaluateMock({
+        'getAllStudies': (e, s) => (++s.studiesCall === 1
+          ? [{ id: 's1', name: 'RSI' }]
+          // After: My Strategy did NOT land; user added MACD concurrently
+          : [{ id: 's1', name: 'RSI' }, { id: 's3', name: 'MACD' }]),
+        'nameButton': 'My Strategy',
+        'updateScriptOnChart': null,
+        'getModelMarkers': [],
+        'add-script-to-chart': 'Add to chart',
+      }),
     });
     const r = await pine.smartCompile();
     assert.equal(r.study_added, false, 'mismatched study name must not count as study_added');
@@ -179,18 +245,14 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_smartCompile_smoke_no_new_studies', async () => {
-    let call = 0;
     installCdpMocks({
-      evaluate: async () => {
-        call++;
-        if (call === 1) return true;    // PINE_EDITOR_DIALOG_PRESENT
-        if (call === 2) return true;    // FIND_MONACO
-        if (call === 3) return [{ id: 's1', name: 'RSI' }];
-        if (call === 4) return 'My Strategy';
-        if (call === 5) return 'Update on chart'; // existing study updated
-        if (call === 6) return [];
-        return [{ id: 's1', name: 'RSI' }]; // no diff
-      },
+      evaluate: tvEvaluateMock({
+        'getAllStudies': [{ id: 's1', name: 'RSI' }],  // identical before/after — no diff
+        'nameButton': 'My Strategy',
+        'updateScriptOnChart': null,
+        'getModelMarkers': [],
+        'add-script-to-chart': 'Update on chart',      // existing study updated
+      }),
     });
     const r = await pine.smartCompile();
     assert.equal(r.study_added, false);
@@ -385,15 +447,11 @@ describe('core/pine.js — smoke', () => {
   //  9..N. poll for title-button text to match (early-exit when match)
   //  N+1. close dialog (returns undefined)
   it('test_switchScript_smoke_short_circuits_when_already_active', async () => {
-    let evalIdx = 0;
     installCdpMocks({
       getClient: async () => fakeCdpClient(),
-      evaluate: async () => {
-        evalIdx++;
-        if (evalIdx === 1) return true;       // PINE_EDITOR_DIALOG_PRESENT
-        if (evalIdx === 2) return true;       // MONACO_PINE_EDITOR_AVAILABLE
-        return 'My Strategy';                  // current name (matches)
-      },
+      evaluate: tvEvaluateMock({
+        'nameButton': 'My Strategy',             // CURRENT_SCRIPT_EXPR (matches)
+      }),
     });
     const r = await pine.switchScript({ name: 'My Strategy' });
     assert.equal(r.success, true);
@@ -402,19 +460,15 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_switchScript_smoke_throws_when_picker_does_not_open', async () => {
-    let evalIdx = 0;
     installCdpMocks({
       getClient: async () => fakeCdpClient(),
-      evaluate: async () => {
-        evalIdx++;
-        if (evalIdx === 1) return true;          // PINE_EDITOR_DIALOG_PRESENT
-        if (evalIdx === 2) return true;          // MONACO_PINE_EDITOR_AVAILABLE
-        if (evalIdx === 3) return 'Different';   // currentBefore (not target)
-        // attempt 0: dismiss(4), activate+focus(5), [Cmd+O via cdp], poll(6)
-        if (evalIdx === 6) return false;         // poll for dialog → timeout
-        // attempt 1: dismiss(7), activate+focus(8), [Ctrl+O via cdp], poll(9)
-        return undefined;                        // all other polls → falsy → throw
-      },
+      evaluate: tvEvaluateMock({
+        'searchbox': undefined,
+        'itemInfo': undefined,
+        'nameButton': 'Different',               // currentBefore (not target)
+        'pine-facade/list': 'no_test_api',       // API kick unavailable → picker path
+        'open-user-script-dialog': false,        // picker never mounts
+      }),
     });
     await assert.rejects(
       pine.switchScript({ name: 'My Strategy' }),
@@ -423,22 +477,16 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_switchScript_smoke_completes_via_react_onclick', async () => {
-    let evalIdx = 0;
     installCdpMocks({
       getClient: async () => fakeCdpClient(),
-      evaluate: async () => {
-        evalIdx++;
-        if (evalIdx === 1) return true;          // PINE_EDITOR_DIALOG_PRESENT
-        if (evalIdx === 2) return true;          // MONACO_PINE_EDITOR_AVAILABLE
-        if (evalIdx === 3) return 'Different';   // currentBefore
-        if (evalIdx === 4) return undefined;     // dismissBlockingDialogs
-        if (evalIdx === 5) return undefined;     // activate + focus editor ([Cmd+O via cdp])
-        if (evalIdx === 6) return true;          // picker dialog appears
-        if (evalIdx === 7) return undefined;     // set search input
-        if (evalIdx === 8) return { ok: true, matched_via: 'exact_title' };  // React onClick
-        if (evalIdx === 9) return 'My Strategy'; // title-button after click (matches on first poll)
-        return undefined;                         // dialog close
-      },
+      evaluate: tvEvaluateMock({
+        'searchbox': undefined,                                       // set search input
+        'itemInfo': { ok: true, matched_via: 'exact_title' },         // React onClick on row
+        'data-qa-id="close"': undefined,                              // close picker
+        'nameButton': (e, s) => (++s.currentScriptCall === 1 ? 'Different' : 'My Strategy'),
+        'pine-facade/list': 'no_test_api',                            // API kick unavailable
+        'open-user-script-dialog': true,                              // picker mounts
+      }),
     });
     const r = await pine.switchScript({ name: 'My Strategy' });
     assert.equal(r.success, true);
@@ -447,21 +495,16 @@ describe('core/pine.js — smoke', () => {
   });
 
   it('test_switchScript_smoke_throws_when_script_not_in_picker', async () => {
-    let evalIdx = 0;
     installCdpMocks({
       getClient: async () => fakeCdpClient(),
-      evaluate: async () => {
-        evalIdx++;
-        if (evalIdx === 1) return true;          // PINE_EDITOR_DIALOG_PRESENT
-        if (evalIdx === 2) return true;          // MONACO_PINE_EDITOR_AVAILABLE
-        if (evalIdx === 3) return 'Different';   // currentBefore
-        if (evalIdx === 4) return undefined;     // dismissBlockingDialogs
-        if (evalIdx === 5) return undefined;     // activate + focus editor ([Cmd+O via cdp])
-        if (evalIdx === 6) return true;          // picker dialog appears
-        if (evalIdx === 7) return undefined;     // set search input
-        if (evalIdx === 8) return { error: 'no_match', searched: 'Missing', results: ['Foo', 'Bar'] };
-        return undefined;                         // dialog close
-      },
+      evaluate: tvEvaluateMock({
+        'searchbox': undefined,
+        'itemInfo': { error: 'no_match', searched: 'Missing', results: ['Foo', 'Bar'] },
+        'data-qa-id="close"': undefined,
+        'nameButton': 'Different',
+        'pine-facade/list': 'no_test_api',
+        'open-user-script-dialog': true,
+      }),
     });
     await assert.rejects(
       pine.switchScript({ name: 'Missing' }),

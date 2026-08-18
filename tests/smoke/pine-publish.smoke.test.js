@@ -3,19 +3,27 @@ import assert from 'node:assert/strict';
 import { installCdpMocks, resetCdpMocks, cleanupConnection } from '../helpers/mock-cdp.js';
 import { publishDialogInspect } from '../../src/core/pine-publish.js';
 
+// Content-aware evaluate mock (same idea as tvEvaluateMock in
+// pine.smoke.test.js): keyed on expression substrings, not call ordinals,
+// so probes inserted into ensurePineEditorOpen don't shift the sequence.
+function publishEvaluateMock({ click, dialog }) {
+  return async (expr) => {
+    const e = String(expr);
+    if (e.includes('publishButton')) return click;   // publish-button probe
+    if (e.includes('pine-editor-dialog') && e.includes('offsetParent')) return true;
+    if (e.includes('extractIfNeeded')) return true;
+    if (e.includes('editorBaseLayoutContainer-dialog-') && e.includes('_placement')) return false;
+    if (e.includes('dialog_found')) return dialog;   // dialog dump probe
+    return undefined;
+  };
+}
+
 describe('core/pine-publish.js — smoke', () => {
   after(async () => { resetCdpMocks(); await cleanupConnection(); });
 
   it('returns error when Publish button not found', async () => {
-    let n = 0;
     installCdpMocks({
-      evaluate: async () => {
-        n++;
-        if (n === 1) return true;       // PINE_EDITOR_DIALOG_PRESENT
-        if (n === 2) return true;       // MONACO_PINE_EDITOR_AVAILABLE
-        if (n === 3) return { clicked: false };  // publish button probe
-        return null;
-      },
+      evaluate: publishEvaluateMock({ click: { clicked: false }, dialog: null }),
     });
     const r = await publishDialogInspect();
     assert.equal(r.success, false);
@@ -23,15 +31,11 @@ describe('core/pine-publish.js — smoke', () => {
   });
 
   it('returns error when dialog does not appear after click', async () => {
-    let n = 0;
     installCdpMocks({
-      evaluate: async () => {
-        n++;
-        if (n === 1) return true;
-        if (n === 2) return true;
-        if (n === 3) return { clicked: true, text: 'Publish script', aria: null, data_name: null };
-        return { dialog_found: false };
-      },
+      evaluate: publishEvaluateMock({
+        click: { clicked: true, text: 'Publish script', aria: null, data_name: null },
+        dialog: { dialog_found: false },
+      }),
     });
     const r = await publishDialogInspect();
     assert.equal(r.success, false);
@@ -40,14 +44,10 @@ describe('core/pine-publish.js — smoke', () => {
   });
 
   it('returns full dialog dump on happy path', async () => {
-    let n = 0;
     installCdpMocks({
-      evaluate: async () => {
-        n++;
-        if (n === 1) return true;
-        if (n === 2) return true;
-        if (n === 3) return { clicked: true, text: 'Publish script', aria: 'Publish script', data_name: null };
-        return {
+      evaluate: publishEvaluateMock({
+        click: { clicked: true, text: 'Publish script', aria: 'Publish script', data_name: null },
+        dialog: {
           dialog_found: true,
           dialog_class: 'publish-dialog-x9',
           dialog_role: 'dialog',
@@ -64,8 +64,8 @@ describe('core/pine-publish.js — smoke', () => {
           ],
           headings: ['Publish script'],
           editor_containers: [],
-        };
-      },
+        },
+      }),
     });
     const r = await publishDialogInspect();
     assert.equal(r.success, true);

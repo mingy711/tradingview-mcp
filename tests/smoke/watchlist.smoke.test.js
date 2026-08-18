@@ -95,15 +95,17 @@ describe('core/watchlist.js — smoke', () => {
   it('test_openWatchlistMenu_opens_via_pointer_click', async () => {
     // A programmatic btn.click() does not open TradingView's React dropdown;
     // openWatchlistMenu must dispatch a real CDP pointer click and verify the
-    // menu rendered. Calls: 1=button rect, 2=menuVisible(false), 3=menuVisible(true).
+    // menu rendered. Calls: 1=blocking-pine-dialog probe (none), 2=button
+    // rect, 3=menuVisible(false), 4=menuVisible(true).
     const client = fakeCdpClient();
     let call = 0;
     installCdpMocks({
       getClient: async () => client,
       evaluate: async () => {
         call++;
-        if (call === 1) return { x: 1049, y: 66 };  // button center
-        if (call === 2) return { open: false };      // not open yet
+        if (call === 1) return false;                // no modal Pine dialog
+        if (call === 2) return { x: 1049, y: 66 };   // button center
+        if (call === 3) return { open: false };      // not open yet
         return { open: true };                       // opened after the click
       },
     });
