@@ -69,6 +69,57 @@ async function selectDropdownOption(c, triggerSelector, optionMatch, label, { _d
   return selectOpenDropdownOption(c, optionMatch, label, { _deps });
 }
 
+// TradingView's alert dialog exposes its controls behind hashed CSS classes
+// that rotate on frontend releases: '.select-VfhgWFqC' (condition source) and
+// '.dropdownButton-lFPR_Qij' (alert condition) both drifted and matched
+// nothing, which is what made every watchlist alert fail with "condition
+// source selector not found". Same bug class as 2f0cf6e/2f.. (the menu
+// lookup) — anchor on stable data-qa-id hooks instead of hashed classes.
+const ALERT_DIALOG_SELECTOR = '[data-qa-id="alerts-create-edit-dialog"]';
+const ALERT_MESSAGE_DIALOG_SELECTOR = '[data-qa-id="alerts-message-edit-dialog"]';
+
+// Poll a boolean expression instead of sleeping a fixed amount — TV renders
+// these dialogs asynchronously and the delay varies with chart load.
+async function waitFor(expression, { _deps, timeoutMs = 5000, intervalMs = 150 } = {}) {
+  const { evaluate } = _resolve(_deps);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await evaluate(expression)) return true;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  return false;
+}
+
+// The condition-source select is the topmost sizeable [class*="select-"] inside
+// the dialog that carries NO data-qa-id of its own (its operator-dropdown and
+// resolution-dropdown siblings do).
+async function selectConditionSource(c, study, { _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
+  const trigger = await evaluate(`
+    (function() {
+      var dlg = document.querySelector('${ALERT_DIALOG_SELECTOR}');
+      if (!dlg) return { error: 'alert dialog did not open' };
+      var nodes = dlg.querySelectorAll('[class*="select-"]');
+      var best = null;
+      for (var i = 0; i < nodes.length; i++) {
+        var el = nodes[i];
+        if (el.getAttribute('data-qa-id')) continue;
+        var r = el.getBoundingClientRect();
+        if (r.width < 100 || r.height < 20) continue;
+        if (!best || r.y < best.y) best = { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      }
+      if (!best) return { error: 'condition source selector not found' };
+      return best;
+    })()
+  `);
+  if (trigger?.error) throw new Error(trigger.error);
+
+  await dispatchClick(c, trigger.x, trigger.y);
+  await new Promise(r => setTimeout(r, 400));
+
+  return selectOpenDropdownOption(c, study, 'condition source', { _deps });
+}
+
 async function selectTriggerFrequency(c, trigger, { _deps } = {}) {
   const { evaluate } = _resolve(_deps);
   const field = await evaluate(`
@@ -291,19 +342,27 @@ export async function createForWatchlist({ watchlistName, study, alertCondition,
   await new Promise(r => setTimeout(r, 700));
 
   if (study) {
-    await selectDropdownOption(c, '.select-VfhgWFqC', study, 'condition source', { _deps });
+    await selectConditionSource(c, study, { _deps });
   }
 
   if (alertCondition) {
-    const current = await evaluate(`
+    // A study exposing a single alertcondition() is pre-filled by TV and the
+    // control is rendered readonly — clicking it opens no option list, so an
+    // already-matching or non-interactive control is success, not a failure.
+    const cond = await evaluate(`
       (function() {
-        var dd = document.querySelector('.dropdownButton-lFPR_Qij');
-        return dd ? dd.textContent.trim() : null;
+        var dlg = document.querySelector('${ALERT_DIALOG_SELECTOR}');
+        var dd = (dlg || document).querySelector('[data-qa-id="operator-dropdown"]');
+        if (!dd) return { missing: true };
+        return {
+          text: dd.textContent.trim(),
+          locked: /readonly|disabled/.test(dd.className || '') || dd.getAttribute('aria-disabled') === 'true'
+        };
       })()
     `);
-    if (current === null) throw new Error('Alert condition selector not found (study may not expose alertcondition() options)');
-    if (current.toLowerCase().indexOf(alertCondition.toLowerCase()) === -1) {
-      await selectDropdownOption(c, '.dropdownButton-lFPR_Qij', alertCondition, 'alert condition', { _deps });
+    if (cond?.missing) throw new Error('Alert condition selector not found (study may not expose alertcondition() options)');
+    if (!cond.locked && cond.text.toLowerCase().indexOf(alertCondition.toLowerCase()) === -1) {
+      await selectDropdownOption(c, '[data-qa-id="operator-dropdown"]', alertCondition, 'alert condition', { _deps });
     }
   }
 
@@ -321,12 +380,21 @@ export async function createForWatchlist({ watchlistName, study, alertCondition,
       })()
     `);
     if (opened?.error) throw new Error(opened.error);
-    await new Promise(r => setTimeout(r, 400));
+
+    // The Edit-message dialog is a React portal and does not always exist 400ms
+    // after the click — a fixed sleep made this step fail intermittently with
+    // "Alert name input not found". Poll for the dialog instead.
+    const dialogReady = await waitFor(
+      `(function() { return !!document.querySelector('${ALERT_MESSAGE_DIALOG_SELECTOR}'); })()`,
+      { _deps }
+    );
+    if (!dialogReady) throw new Error('Edit message dialog did not open');
 
     if (message) {
       const set = await evaluate(`
         (function() {
-          var textarea = document.querySelector('textarea');
+          var dlg = document.querySelector('${ALERT_MESSAGE_DIALOG_SELECTOR}');
+          var textarea = (dlg || document).querySelector('textarea');
           if (!textarea) return { error: 'Message textarea not found' };
           var nativeSet = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
           nativeSet.call(textarea, ${safeString(message)});
@@ -338,9 +406,14 @@ export async function createForWatchlist({ watchlistName, study, alertCondition,
     }
 
     if (alertName) {
+      // Target the stable alert-name hook: a bare input[type=text] also matches
+      // the symbol/watchlist search boxes outside the dialog. Note TV packs
+      // several tokens into this data-qa-id, hence the substring match.
       const set = await evaluate(`
         (function() {
-          var input = document.querySelector('input[type="text"]');
+          var dlg = document.querySelector('${ALERT_MESSAGE_DIALOG_SELECTOR}');
+          var input = (dlg || document).querySelector('[data-qa-id*="alert-name-input"]')
+            || (dlg || document).querySelector('input[type="text"]');
           if (!input) return { error: 'Alert name input not found' };
           var nativeSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
           nativeSet.call(input, ${safeString(alertName)});
@@ -353,7 +426,8 @@ export async function createForWatchlist({ watchlistName, study, alertCondition,
 
     const applied = await evaluate(`
       (function() {
-        var btns = document.querySelectorAll('button');
+        var dlg = document.querySelector('${ALERT_MESSAGE_DIALOG_SELECTOR}');
+        var btns = (dlg || document).querySelectorAll('button');
         for (var i = 0; i < btns.length; i++) {
           if (/^apply$/i.test(btns[i].textContent.trim())) { btns[i].click(); return { found: true }; }
         }
@@ -366,18 +440,56 @@ export async function createForWatchlist({ watchlistName, study, alertCondition,
 
   const created = await evaluate(`
     (function() {
-      var btns = document.querySelectorAll('button');
-      for (var i = 0; i < btns.length; i++) {
-        if (/^create$/i.test(btns[i].textContent.trim()) && btns[i].offsetParent !== null) {
-          btns[i].click();
-          return { found: true };
+      var dlg = document.querySelector('${ALERT_DIALOG_SELECTOR}');
+      var submit = dlg && dlg.querySelector('[data-qa-id="submit"]');
+      if (!submit) {
+        var btns = (dlg || document).querySelectorAll('button');
+        for (var i = 0; i < btns.length; i++) {
+          if (/^create$/i.test(btns[i].textContent.trim()) && btns[i].offsetParent !== null) {
+            submit = btns[i];
+            break;
+          }
         }
       }
-      return { error: 'Create button not found' };
+      if (!submit) return { error: 'Create button not found' };
+      submit.click();
+      return { found: true };
     })()
   `);
   if (created?.error) throw new Error(created.error);
-  await new Promise(r => setTimeout(r, 500));
+
+  // TradingView can reject the save and leave the dialog open with an inline
+  // "Alert saving failed" — most often because the account's plan caps how many
+  // WATCHLIST alerts may exist (Premium allows 2) and TV then shows its upgrade
+  // promo. Reporting success here would hide a silently missing alert, so read
+  // the dialog back: it closes on success.
+  const saved = await waitFor(
+    `(function() { return !document.querySelector('${ALERT_DIALOG_SELECTOR}'); })()`,
+    { _deps, timeoutMs: 6000 }
+  );
+  if (!saved) {
+    const why = await evaluate(`
+      (function() {
+        var dlg = document.querySelector('${ALERT_DIALOG_SELECTOR}');
+        var text = dlg ? (dlg.textContent || '') : '';
+        var promo = document.querySelector('[data-qa-id="promo-dialog-close-button"]');
+        var limit = null;
+        if (promo) {
+          var host = promo;
+          for (var i = 0; i < 6 && host; i++) host = host.parentElement;
+          var m = (host ? host.textContent || '' : '').match(/has (\\d+) watchlist alerts? as its limit/i);
+          if (m) limit = Number(m[1]);
+        }
+        var cancel = dlg && dlg.querySelector('[data-qa-id="cancel"]');
+        if (cancel) cancel.click();
+        return { failed: /alert saving failed/i.test(text), limit: limit };
+      })()
+    `);
+    const limitNote = why?.limit != null
+      ? ` Your TradingView plan allows only ${why.limit} watchlist alert(s) — delete an existing one first (alert_list / alert_delete).`
+      : '';
+    throw new Error('TradingView rejected the alert' + (why?.failed ? ' ("Alert saving failed")' : '') + '.' + limitNote);
+  }
 
   const activeWatchlistName = await getActiveWatchlistName({ _deps });
 
