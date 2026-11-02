@@ -300,4 +300,72 @@ describe('core/alerts.js — smoke', () => {
       assert.ok(days <= 60.1 && days >= 59.9, `expiration capped at 60 days, got ${days}`);
     });
   });
+
+  // ---------------------------------------------------------------------
+  // createForWatchlist's dropdown option picker.
+  //
+  // The picker is pure in-page JS, so run the generated snippet against a
+  // stub document instead of a live dialog. Duplicate study instances on the
+  // chart show up as options differing only by a trailing version
+  // ("…Watchlist Levels (5)v129.0" / "v130.0"); the condition source must land
+  // on the newest, or an alert silently binds to a stale copy of the script.
+  // ---------------------------------------------------------------------
+  describe('__buildOptionPickerScript', () => {
+    function pick(optionMatch, optionTexts, preferHighestVersion) {
+      const script = alerts.__buildOptionPickerScript(optionMatch, 'condition source', preferHighestVersion);
+      const document = {
+        querySelectorAll: () => optionTexts.map((text, i) => ({
+          textContent: text,
+          getBoundingClientRect: () => ({ x: 100, y: 200 + i * 20, width: 300, height: 18 }),
+        })),
+      };
+      // Wrap in parens: the script starts with a newline, and `return \n (...)`
+      // would trip ASI and hand back undefined.
+      return new Function('document', 'return (' + script + ')')(document);
+    }
+
+    const DUPES = [
+      'Price',
+      'Analyst-Claude — Watchlist Levels (5)v129.0',
+      'Analyst-Claude — Watchlist Levels (5)v130.0',
+      'MACD (close, 12, 26, 9)',
+    ];
+
+    it('test_optionPicker_smoke_prefersHighestVersion', () => {
+      const r = pick('Analyst-Claude', DUPES, true);
+      assert.equal(r.text, 'Analyst-Claude — Watchlist Levels (5)v130.0');
+      assert.equal(r.version, 130);
+    });
+
+    it('test_optionPicker_smoke_firstMatchWithoutPreference', () => {
+      const r = pick('Analyst-Claude', DUPES, false);
+      assert.equal(r.text, 'Analyst-Claude — Watchlist Levels (5)v129.0');
+    });
+
+    it('test_optionPicker_smoke_unversionedOptionStillMatches', () => {
+      const r = pick('EMA', ['Price', 'EMA (199, close)'], true);
+      assert.equal(r.text, 'EMA (199, close)');
+      assert.equal(r.version, -1);
+    });
+
+    it('test_optionPicker_smoke_preferenceDoesNotCrossStudies', () => {
+      // A higher-versioned OTHER study must not win over the asked-for one.
+      const r = pick('Analyst-Claude', [
+        'Sniper-Claude — Master Levels (14, 7, 60)v187.0',
+        'Analyst-Claude — Watchlist Levels (5)v130.0',
+      ], true);
+      assert.equal(r.text, 'Analyst-Claude — Watchlist Levels (5)v130.0');
+    });
+
+    it('test_optionPicker_smoke_noMatchReturnsError', () => {
+      const r = pick('Nope-Claude', DUPES, true);
+      assert.match(r.error, /No condition source option matching "Nope-Claude"/);
+    });
+
+    it('test_optionPicker_smoke_returnsClickCentre', () => {
+      const r = pick('Price', ['Price'], true);
+      assert.equal(r.x, 250);
+      assert.equal(r.y, 209);
+    });
+  });
 });

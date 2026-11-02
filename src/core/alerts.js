@@ -29,21 +29,49 @@ function _resolve(deps) {
   };
 }
 
-async function selectOpenDropdownOption(c, optionMatch, label, { _deps } = {}) {
-  const { evaluate } = _resolve(_deps);
-  const option = await evaluate(`
+// preferHighestVersion: TradingView labels study options with a trailing
+// version ("…Watchlist Levels (5)v131.0"), and duplicate study instances on the
+// chart appear as several options differing only by that version. Taking the
+// first match would bind the alert to the stale copy, so the condition-source
+// pick asks for the highest version instead. Every other dropdown keeps
+// first-match semantics.
+//
+// Exported for tests: the picker is pure in-page JS, so it is built as a string
+// here and exercised directly rather than through a live dialog.
+export function __buildOptionPickerScript(optionMatch, label, preferHighestVersion) {
+  return `
     (function() {
       var target = ${safeString(optionMatch)}.toLowerCase();
+      var prefer = ${preferHighestVersion ? 'true' : 'false'};
       var options = document.querySelectorAll('[role="option"]');
+      var best = null;
       for (var i = 0; i < options.length; i++) {
-        if (options[i].textContent.trim().toLowerCase().indexOf(target) !== -1) {
-          var r = options[i].getBoundingClientRect();
-          return { x: r.x + r.width / 2, y: r.y + r.height / 2, text: options[i].textContent.trim() };
+        var text = options[i].textContent.trim();
+        if (text.toLowerCase().indexOf(target) === -1) continue;
+        var m = text.match(/v(\\d+(?:\\.\\d+)?)$/);
+        var r = options[i].getBoundingClientRect();
+        var cand = {
+          x: r.x + r.width / 2,
+          y: r.y + r.height / 2,
+          text: text,
+          version: m ? parseFloat(m[1]) : -1,
+        };
+        if (!best) {
+          best = cand;
+          if (!prefer) break;
+        } else if (prefer && cand.version > best.version) {
+          best = cand;
         }
       }
+      if (best) return best;
       return { error: 'No ' + ${safeString(label)} + ' option matching "' + ${safeString(optionMatch)} + '"' };
     })()
-  `);
+  `;
+}
+
+async function selectOpenDropdownOption(c, optionMatch, label, { _deps, preferHighestVersion = false } = {}) {
+  const { evaluate } = _resolve(_deps);
+  const option = await evaluate(__buildOptionPickerScript(optionMatch, label, preferHighestVersion));
   if (option?.error) throw new Error(option.error);
 
   await dispatchClick(c, option.x, option.y);
@@ -117,7 +145,7 @@ async function selectConditionSource(c, study, { _deps } = {}) {
   await dispatchClick(c, trigger.x, trigger.y);
   await new Promise(r => setTimeout(r, 400));
 
-  return selectOpenDropdownOption(c, study, 'condition source', { _deps });
+  return selectOpenDropdownOption(c, study, 'condition source', { _deps, preferHighestVersion: true });
 }
 
 async function selectTriggerFrequency(c, trigger, { _deps } = {}) {
