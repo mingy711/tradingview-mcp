@@ -618,6 +618,62 @@ export async function removeStudiesByTitle({ title_match, _deps } = {}) {
   };
 }
 
+/**
+ * On-chart Pine studies whose title contains title_match, with the script
+ * version each instance is actually running. getAllStudies() has no version,
+ * so a stale instance is otherwise indistinguishable from a fresh one.
+ */
+export async function getPineStudies({ title_match, _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
+  if (!title_match || typeof title_match !== 'string') throw new Error('title_match required');
+  return await evaluate(`
+    (function() {
+      var target = ${safeString(title_match.toLowerCase())};
+      return ${CHART_API}._chartWidget.model().model().dataSources().filter(function(s) {
+        return typeof s.metaInfo === 'function';
+      }).map(function(s) {
+        var m = s.metaInfo() || {};
+        return {
+          id: s.id(),
+          name: String(m.description || ''),
+          version: m.pine && m.pine.version != null ? parseFloat(m.pine.version) : null,
+          visible: s.isVisible(),
+        };
+      }).filter(function(s) { return s.name.toLowerCase().indexOf(target) !== -1; });
+    })()
+  `);
+}
+
+export async function setStudyVisible({ entity_id, visible, _deps }) {
+  const { evaluate } = _resolve(_deps);
+  await evaluate(`${CHART_API}.getStudyById(${safeString(entity_id)}).setVisible(${visible ? 'true' : 'false'})`);
+}
+
+/**
+ * Save the chart layout and wait for the server callback. Without this, a
+ * page reload (tv_reconnect) restores the layout's OLD study instances.
+ */
+export async function saveLayout({ _deps } = {}) {
+  const { evaluate } = _resolve(_deps);
+  const token = `__saveLayout_${Date.now()}`;
+  await evaluate(`
+    (function() {
+      window.${token} = 'pending';
+      window.TradingViewApi.saveChartToServer(
+        function() { window.${token} = 'ok'; },
+        function() { window.${token} = 'failed'; }
+      );
+    })()
+  `);
+  let status = 'pending';
+  for (let i = 0; i < 50 && status === 'pending'; i++) {
+    await new Promise(r => setTimeout(r, 200));
+    status = await evaluate(`window.${token}`);
+  }
+  await evaluate(`delete window.${token}`);
+  return { success: status === 'ok', status };
+}
+
 export async function getVisibleRange({ _deps } = {}) {
   const { evaluate } = _resolve(_deps);
   const result = await evaluate(`

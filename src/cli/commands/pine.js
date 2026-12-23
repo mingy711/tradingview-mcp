@@ -112,11 +112,12 @@ register('pine', {
       options: {
         file: { type: 'string', short: 'f', description: '.pine file path (required)' },
         'clean-match': { type: 'string', description: 'Title substring to remove from chart before deploy. Omit = auto-derive from indicator()/strategy() title. Pass empty "" to skip pre-clean.' },
+        'expect-script': { type: 'string', description: 'Exact saved-script name the editor must be bound to; on mismatch nothing is changed.' },
       },
       handler: (opts) => {
         if (!opts.file) throw new Error('--file is required. Usage: tv pine deploy --file my.pine');
         const cleanMatch = opts['clean-match'] === '' ? null : opts['clean-match'];
-        return deployCore.deployScript({ pinePath: opts.file, cleanMatch });
+        return deployCore.deployScript({ pinePath: opts.file, cleanMatch, expectScript: opts['expect-script'] });
       },
     }],
     ['publish-inspect', {

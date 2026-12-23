@@ -107,40 +107,49 @@ export function deriveCleanMatch(source, pinePath) {
 }
 
 /**
- * File-based atomic Pine deploy.
+ * File-based Pine deploy: delete old study → save → add to chart → save layout.
  *
  * Steps:
- *   0. Read source from pinePath; reject empty.
- *   1. (Optional) Pre-clean same-title instances from chart. CRITICAL:
- *      must happen BEFORE Add-to-chart, otherwise TV uses
- *      "Update on chart" semantics, which can produce a duplicate
- *      instance or a "Cannot add a script with unsaved changes" dialog.
- *      Caller controls: pass cleanMatch:null to skip; omit to auto-derive
- *      from indicator()/strategy() title; or pass an explicit substring.
- *   2. setSource — inject via Monaco setValue with 15 s polling.
- *   3. save — Ctrl+S + Save-dialog handler.
- *   4. smartCompile — click "Add to chart" / "Update on chart" via
- *      hardened selector + diff studies before/after to verify the new
- *      study was actually added (honest_success).
- *   5. getErrors — read compile-marker errors from Monaco.
+ *   0. Read source; reject empty. With expectScript, refuse to touch
+ *      anything unless the editor is bound to exactly that saved script.
+ *   1. Remove same-title instances from the chart (cleanMatch: null skips;
+ *      omitted = derived from the indicator()/strategy() title).
+ *   2. setSource, then save. An unsaved script cannot be added ("save this
+ *      script before adding?" modal), so a failed save stops here.
+ *   3. smartCompile — click "Add to chart".
+ *   4. Verify exactly one instance is on the chart AND it runs the version
+ *      just saved. TV adds the study asynchronously, so poll for it.
+ *   5. Restore hidden state if the old instance was hidden.
+ *   6. Save the layout, or the next page reload resurrects the old instance.
  *
- * Returns { success, errors, study_added, matched_study, pre_cleaned,
- *           pine_title, source_bytes, file }
+ * `success` is true only if every step was verified; `failed_step` names the
+ * first one that was not. Steps 4-6 are skipped when cleanMatch is null.
  */
-export async function deployScript({ pinePath, cleanMatch, _deps } = {}) {
+export async function deployScript({ pinePath, cleanMatch, expectScript, _deps } = {}) {
   if (!pinePath) throw new Error('pinePath is required');
   const pine = _deps?.pine || _pine;
   const chart = _deps?.chart || _chart;
   const readFileImpl = _deps?.readFile || readFile;
+  const pollMs = _deps?.pollMs ?? 300;
 
   const source = await readFileImpl(pinePath, 'utf-8');
   if (!source.trim()) throw new Error(`File is empty: ${pinePath}`);
 
-  // Step 1 — pre-clean
+  if (expectScript) {
+    const { current_script: bound } = await pine.getSource({ _deps });
+    if (bound !== expectScript) {
+      throw new Error(`Editor is bound to "${bound}", not "${expectScript}". Nothing was changed.`);
+    }
+  }
+
+  // Step 1 — delete the old study
   let preCleaned = null;
+  let wasHidden = false;
   const match = cleanMatch === undefined ? deriveCleanMatch(source, pinePath) : cleanMatch;
   if (match) {
     try {
+      const prior = await chart.getPineStudies({ title_match: match, _deps });
+      wasHidden = prior.length > 0 && prior.every(s => s.visible === false);
       const r = await chart.removeStudiesByTitle({ title_match: match, _deps });
       preCleaned = { match, removed: r.removed || [], matched: r.matched || [] };
     } catch (e) {
@@ -148,31 +157,59 @@ export async function deployScript({ pinePath, cleanMatch, _deps } = {}) {
     }
   }
 
-  // Step 2 — inject source
+  // Step 2 — inject + save
   await pine.setSource({ source, _deps });
+  const save = await pine.save({ _deps });
+  const result = {
+    success: false,
+    failed_step: null,
+    saved_version: save.version_after ?? null,
+    pre_cleaned: preCleaned,
+    source_bytes: source.length,
+    file: pinePath,
+    save,
+  };
+  if (save.success === false) return { ...result, failed_step: 'save' };
 
-  // Step 3 — save
-  await pine.save({ _deps });
-
-  // Step 4 — Add-to-chart (with honest success check)
+  // Step 3 — add to chart
   const compile = await pine.smartCompile({ _deps });
-
-  // Step 5 — collect Monaco errors
   let errors = [];
   try {
     const e = await pine.getErrors({ _deps });
     errors = e.errors || [];
   } catch { /* getErrors is best-effort */ }
-
-  return {
-    success: errors.length === 0 && compile.study_added !== false,
+  Object.assign(result, {
     errors,
     study_added: compile.study_added,
     matched_study: compile.matched_study || null,
     pine_title: compile.pine_title || null,
-    pre_cleaned: preCleaned,
-    source_bytes: source.length,
-    file: pinePath,
     compile,
-  };
+  });
+  // Monaco severity 8 = error; 4 = warning (e.g. "outdated version").
+  if (errors.some(e => e.severity === undefined || e.severity >= 8)) return { ...result, failed_step: 'compile' };
+  if (!match) {
+    const ok = compile.study_added !== false;
+    return { ...result, success: ok, failed_step: ok ? null : 'add_to_chart' };
+  }
+
+  // Step 4 — exactly one instance, running the saved version
+  const wantVersion = result.saved_version == null ? null : parseFloat(result.saved_version);
+  const isCurrent = list => list.length === 1 && (wantVersion === null || list[0].version === wantVersion);
+  let onChart = [];
+  for (let i = 0; i < 40; i++) {
+    onChart = await chart.getPineStudies({ title_match: match, _deps });
+    if (isCurrent(onChart)) break;
+    await new Promise(r => setTimeout(r, pollMs));
+  }
+  result.on_chart = onChart;
+  if (!isCurrent(onChart)) return { ...result, failed_step: 'add_to_chart' };
+  result.study_added = true;
+
+  // Step 5 — keep a hidden study hidden
+  if (wasHidden) await chart.setStudyVisible({ entity_id: onChart[0].id, visible: false, _deps });
+
+  // Step 6 — persist the swap
+  result.layout_saved = (await chart.saveLayout({ _deps })).success;
+  if (!result.layout_saved) return { ...result, failed_step: 'save_layout' };
+  return { ...result, success: true };
 }

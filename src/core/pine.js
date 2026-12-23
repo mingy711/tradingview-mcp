@@ -1219,6 +1219,25 @@ export async function smartCompile({ _deps } = {}) {
   `).catch(() => null);
   if (typeof buttonClicked !== 'string' || buttonClicked.indexOf('api:') !== 0) buttonClicked = null;
 
+  // The add/update button unmounts for a moment after a save while the
+  // header re-renders (live on TV 3.5.1). Clicking in that gap fell through
+  // to the Save button below ("Pine Save"), so the study was never added.
+  // Only an explicit 'absent' keeps waiting.
+  if (!buttonClicked) {
+    for (let i = 0; i < 25; i++) {
+      const state = await evaluate(`
+        (function() {
+          ${FIND_LIVE_CONTAINER_FN}
+          var scope = findLivePineContainer() || document;
+          var btn = scope.querySelector('[data-qa-id="add-script-to-chart"]');
+          return btn && btn.offsetParent !== null ? 'ready' : 'absent';
+        })()
+      `).catch(() => null);
+      if (state !== 'absent') break;
+      await new Promise(r => setTimeout(r, 200));
+    }
+  }
+
   if (!buttonClicked) buttonClicked = await evaluate(`
     (function() {
       ${FIND_LIVE_CONTAINER_FN}

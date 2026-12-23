@@ -42,15 +42,26 @@ indicator("My Cool RSI", overlay=true)
   // save / smartCompile logic (those have their own smoke files).
   function makeStubs(overrides = {}) {
     const calls = [];
+    let reads = 0;
     const chart = {
       removeStudiesByTitle: async (args) => {
         calls.push(['chart.removeStudiesByTitle', args.title_match]);
         return overrides.removeResult || { removed: ['old'], matched: ['old'] };
       },
+      // First call = before the delete; later calls = after Add to chart.
+      getPineStudies: async () => {
+        reads++;
+        return reads === 1
+          ? (overrides.prior || [{ id: 'old', name: 'Test', version: 6, visible: true }])
+          : (overrides.onChart || [{ id: 'new', name: 'Test', version: 7, visible: true }]);
+      },
+      setStudyVisible: async ({ entity_id, visible }) => { calls.push(['chart.setStudyVisible', entity_id, visible]); },
+      saveLayout: async () => { calls.push(['chart.saveLayout']); return { success: overrides.layoutSaved !== false }; },
     };
     const pine = {
       setSource: async ({ source }) => { calls.push(['pine.setSource', source.length]); return { success: true }; },
-      save: async () => { calls.push(['pine.save']); return { success: true }; },
+      getSource: async () => ({ current_script: 'Test' }),
+      save: async () => { calls.push(['pine.save']); return overrides.save || { success: true, version_after: 7 }; },
       smartCompile: async () => {
         calls.push(['pine.smartCompile']);
         return overrides.compile || { study_added: true, matched_study: 'Test', pine_title: 'Test' };
@@ -75,7 +86,7 @@ indicator("My Cool RSI", overlay=true)
       assert.equal(r.study_added, true);
       // Verify call order: pre-clean → setSource → save → smartCompile → getErrors
       assert.deepEqual(calls.map(c => c[0]), [
-        'chart.removeStudiesByTitle', 'pine.setSource', 'pine.save', 'pine.smartCompile', 'pine.getErrors',
+        'chart.removeStudiesByTitle', 'pine.setSource', 'pine.save', 'pine.smartCompile', 'pine.getErrors', 'chart.saveLayout',
       ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -144,6 +155,61 @@ indicator("My Cool RSI", overlay=true)
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  const SRC = { readFile: async () => 'indicator("Test")\nplot(0)', pollMs: 0 };
+  const run = (overrides, opts = {}) => {
+    const { pine, chart, calls } = makeStubs(overrides);
+    return deployScript({ pinePath: '/x/t.pine', ...opts, _deps: { pine, chart, ...SRC } }).then(r => ({ r, calls }));
+  };
+
+  it('failed save stops before Add to chart', async () => {
+    const { r, calls } = await run({ save: { success: false, version_after: 6 } });
+    assert.equal(r.success, false);
+    assert.equal(r.failed_step, 'save');
+    assert.ok(!calls.some(c => c[0] === 'pine.smartCompile'));
+  });
+
+  it('stale on-chart version fails even when a study was added', async () => {
+    const { r, calls } = await run({ onChart: [{ id: 'x', version: 6, visible: true }] });
+    assert.equal(r.failed_step, 'add_to_chart');
+    assert.ok(!calls.some(c => c[0] === 'chart.saveLayout'));
+  });
+
+  it('duplicate instances fail', async () => {
+    const { r } = await run({ onChart: [{ id: 'x', version: 7 }, { id: 'y', version: 7 }] });
+    assert.equal(r.failed_step, 'add_to_chart');
+  });
+
+  it('late study add still succeeds (smartCompile read too early)', async () => {
+    const { r } = await run({ compile: { study_added: false } });
+    assert.equal(r.success, true);
+    assert.equal(r.study_added, true);
+  });
+
+  it('unsaved layout fails', async () => {
+    const { r } = await run({ layoutSaved: false });
+    assert.equal(r.success, false);
+    assert.equal(r.failed_step, 'save_layout');
+  });
+
+  it('keeps a hidden study hidden', async () => {
+    const { calls } = await run({ prior: [{ id: 'old', version: 6, visible: false }] });
+    assert.deepEqual(calls.find(c => c[0] === 'chart.setStudyVisible'), ['chart.setStudyVisible', 'new', false]);
+  });
+
+  it('severity-4 warnings do not fail the deploy', async () => {
+    const { r } = await run({ errors: [{ message: 'outdated', severity: 4 }] });
+    assert.equal(r.success, true);
+  });
+
+  it('expectScript mismatch changes nothing', async () => {
+    const { pine, chart, calls } = makeStubs();
+    await assert.rejects(
+      () => deployScript({ pinePath: '/x/t.pine', expectScript: 'Other', _deps: { pine, chart, ...SRC } }),
+      /bound to "Test", not "Other"/,
+    );
+    assert.deepEqual(calls, []);
   });
 
   it('throws on empty file', async () => {
