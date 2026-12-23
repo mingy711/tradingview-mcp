@@ -335,7 +335,7 @@ Read backtest results from a Pine Script strategy on the chart. The Strategy Tes
 |------|------|
 | `pine_set_source` | 1. Inject code into editor |
 | `pine_compile` | 2a. Manually click "Add to chart" / "Update on chart" |
-| `pine_smart_compile` | 2b. Compile with auto-detection + error check (returns `elapsed_ms`) |
+| `pine_smart_compile` | 2b. Compile with auto-detection + error check (returns `elapsed_ms`). Does not save |
 | `pine_get_errors` | 3. Read compilation errors if any |
 | `pine_get_console` | 4. Read log.info() output |
 | `pine_save` | 5. Save to TradingView cloud |
@@ -349,7 +349,7 @@ Read backtest results from a Pine Script strategy on the chart. The Strategy Tes
 | `pine_open` / `pine_list_scripts` | Open or list saved scripts |
 | `pine_analyze` | Offline static analysis (no chart needed) |
 | `pine_check` | Server-side compile check (no chart needed) |
-| `pine_deploy` | One-shot deploy from a `.pine` file on disk: `pine_set_source` + `pine_save` + `pine_smart_compile`, with auto-derived pre-clean of any prior chart instance. Source is never embedded in the call — no token tax on big scripts |
+| `pine_deploy` | One-shot deploy from a `.pine` file on disk: delete the old study → save → add to chart → verify one instance runs the saved version → save the layout. Reports `failed_step` on failure; `expect_script` refuses to write unless the editor is bound to that script. Source is never embedded in the call |
 | `pine_publish_dialog_inspect` | **Read-only** probe of the "Publish script" dialog — dumps every input/button/heading with class names + label text for selector discovery. Does not submit |
 
 ### Replay Mode

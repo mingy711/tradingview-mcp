@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`pine_deploy expect_script`** (CLI `--expect-script`) — refuses to write
+  unless the editor is bound to exactly that saved script (commit `124c12a`).
+
+### Changed
+
+- **`pine_deploy` verifies the whole swap.** It stops on a failed save, checks
+  that exactly one instance runs the just-saved version, keeps a hidden study
+  hidden, and saves the layout so a reload does not restore the old instance.
+  `success` now requires all of these; `failed_step` names the first that
+  failed. Compiler warnings no longer fail a deploy. `clean_match=""` skips
+  the verification and the layout save (commit `124c12a`).
+
+### Fixed
+
+- **`pine_smart_compile` clicked Save instead of "Add to chart".** TV 3.5.1
+  briefly unmounts the button after a save; the tool now waits for it (commit
+  `124c12a`).
+
+### Known issues
+
+- **`pineEditorTestApi` no longer exists in TV Desktop 3.5.1.** Tools that
+  prefer it fall back to the DOM path, which was verified live for switch,
+  save, compile and deploy.
+- **The CLI can hang after a successful command.** Seen with `tv pine switch`:
+  the result prints but the process does not exit.
+
 ## [1.2.0] - 2026-06-06
 
 Upstream ports (screenshot render-wait, MCP config path, OHLCV symbol

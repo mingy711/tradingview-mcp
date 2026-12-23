@@ -47,7 +47,7 @@ Use `study_filter` parameter to target a specific indicator by name substring (e
 
 ### "Work on Pine Script"
 1. `pine_set_source` → inject code into editor
-2. `pine_smart_compile` → compile with auto-detection + error check
+2. `pine_smart_compile` → compile with auto-detection + error check (does NOT save)
 3. `pine_get_errors` → read compilation errors
 4. `pine_get_console` → read log.info() output
 5. `pine_get_source` → read current code back (WARNING: can be very large for complex scripts)
@@ -64,8 +64,15 @@ one passed to `pine_open` — which clobbers the wrong script or appears to sile
 
 1. `pine_switch_script` → properly switch the editor to the target script (title button +
    script binding) via the Ctrl+O picker
-2. `pine_set_source` → inject the modified code
-3. `pine_smart_compile` / `pine_save` → compile and/or persist
+2. `pine_deploy` with `pine_path` and `expect_script: "<exact saved name>"` → delete the old
+   study, save, add to chart, verify, and save the layout in one call. It changes nothing if the
+   editor is bound to another script. On `success: false`, read `failed_step`.
+
+By hand (source not in a file), the order matters: `pine_set_source` → `pine_save` →
+`chart_remove_studies_by_title` → `pine_smart_compile`. Without `pine_save` the script stays
+"Unsaved version": the chart and any alert keep the previous version, and the next
+`pine_switch_script` is blocked. There is no layout-save tool, so a `tv_reconnect` soon after
+a manual swap can bring the old study back.
 
 ### "Practice trading with replay"
 1. `replay_start` with `date: "2025-03-01"` → enter replay mode
